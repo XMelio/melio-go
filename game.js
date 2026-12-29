@@ -683,10 +683,24 @@ function updateShutter(dt,postEnabled){
     for(let j=0;j<uv.count;j++)uv.setXY(j,uv.getX(j)*scale+du,uv.getY(j)*scale+dv);
     if(solid)colliders.push({minX:x-w/2,maxX:x+w/2,minZ:z-d/2,maxZ:z+d/2,minY:y,maxY:y+h,material:material===woodMat?'wood':[darkMat,containerBlue,containerRed].includes(material)?'metal':'stone'});return mesh;
   }
-  function batchMeshes(meshes,parent,keepTargets=false){
+  function batchMeshes(meshes,parent,keepTargets=false,indexed=false){
     const groups=new Map(),batches=[];
-    for(const mesh of meshes){mesh.updateMatrix();const transformed=mesh.geometry.clone().applyMatrix4(mesh.matrix),geometry=transformed.index?transformed.toNonIndexed():transformed;if(geometry!==transformed)transformed.dispose();if(!groups.has(mesh.material))groups.set(mesh.material,[]);groups.get(mesh.material).push(geometry);if(keepTargets)mesh.visible=false;else{parent.remove(mesh);mesh.geometry.dispose();}}
-    for(const [material,geometries] of groups){const length=geometries.reduce((sum,g)=>sum+g.attributes.position.count,0),geometry=new T.BufferGeometry();for(const name of ['position','normal','uv']){const size=name==='uv'?2:3,data=new Float32Array(length*size);let offset=0;for(const g of geometries){data.set(g.attributes[name].array,offset);offset+=g.attributes[name].array.length;}geometry.setAttribute(name,new T.BufferAttribute(data,size));}geometry.computeBoundingBox();geometry.computeBoundingSphere();geometries.forEach(g=>g.dispose());const batch=new T.Mesh(geometry,material);batch.castShadow=parent===scene;batch.receiveShadow=parent===scene;batch.matrixAutoUpdate=false;parent.add(batch);batches.push(batch);}return batches;
+    for(const mesh of meshes){mesh.updateMatrix();const transformed=mesh.geometry.clone().applyMatrix4(mesh.matrix),geometry=!indexed&&transformed.index?transformed.toNonIndexed():transformed;if(geometry!==transformed)transformed.dispose();if(!groups.has(mesh.material))groups.set(mesh.material,[]);groups.get(mesh.material).push(geometry);if(keepTargets)mesh.visible=false;else{parent.remove(mesh);mesh.geometry.dispose();}}
+    for(const [material,geometries] of groups){const length=geometries.reduce((sum,g)=>sum+g.attributes.position.count,0),geometry=new T.BufferGeometry();for(const name of ['position','normal','uv']){const size=name==='uv'?2:3,data=new Float32Array(length*size);let offset=0;for(const g of geometries){data.set(g.attributes[name].array,offset);offset+=g.attributes[name].array.length;}geometry.setAttribute(name,new T.BufferAttribute(data,size));}
+      // Keep high-resolution anatomical surfaces indexed when batching. Plates
+      // can be non-indexed, so assign their vertices sequential indices.
+      if(indexed){
+        const indices=[];
+        let start=0;
+        for(const g of geometries){
+          const count=g.attributes.position.count;
+          if(g.index){for(const i of g.index.array)indices.push(start+i);}
+          else{for(let i=0;i<count;i++)indices.push(start+i);}
+          start+=count;
+        }
+        geometry.setIndex(indices);
+      }
+      geometry.computeBoundingBox();geometry.computeBoundingSphere();geometries.forEach(g=>g.dispose());const batch=new T.Mesh(geometry,material);batch.castShadow=parent===scene;batch.receiveShadow=parent===scene;batch.matrixAutoUpdate=false;parent.add(batch);batches.push(batch);}return batches;
   }
   // Plane rotated -90° about X: texture row zero is the +Z side.
   function bakeGroundAO(material,volumes){
@@ -1539,7 +1553,10 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
   function oval(parent,material,x,y,z,w,h,d){const m=new T.Mesh(sphereUnit,material);m.position.set(x,y,z);m.scale.set(w/2,h/2,d/2);parent.add(m);return m;}
   function detailBox(parent,material,x,y,z,w,h,d){const m=new T.Mesh(boxGeometry(w,h,d),material);m.position.set(x,y,z);parent.add(m);return m;}
   function tube(parent,material,x,y,z,r,length){const m=new T.Mesh(cylinderUnit,material);m.position.set(x,y,z);m.scale.set(r,length,r);parent.add(m);return m;}
-  function mergePart(part){const meshes=part.children.filter(m=>m.isMesh);if(meshes.length)batchMeshes(meshes,part);}
+  function mergePart(part,indexed=false){
+    const meshes=part.children.filter(m=>m.isMesh);
+    if(meshes.length)batchMeshes(meshes,part,false,indexed);
+  }
   // One shared body per team. Only the head and optics vary with the agent.
   const viewFabric=wovenSleeve();
   function fieldFabric(color){
@@ -1572,11 +1589,34 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     geo.translate(0,0,bevel-d/2);
     const mesh=new T.Mesh(geo,material);mesh.position.set(x,y,z);parent.add(mesh);return mesh;
   }
-  // Radius/height pairs from hem to seam. A continuous profile keeps the joints
-  // covered as the fabric gathers above a cuff, kneepad or harness.
-  function tailoredPart(parent,material,depth,profile){
-    const geometry=new T.LatheGeometry(profile.map(([r,y])=>new T.Vector2(r,y)),16);
-    const mesh=new T.Mesh(geometry,material);mesh.scale.z=depth;parent.add(mesh);
+  // Sections are [height, half width, half depth, forward offset] in metres.
+  // Change the cross-section progressively, with the UV seam down the back.
+  function bodySurface(parent,material,sections,segments=32,sculpt){
+    const geometry=new T.LatheGeometry(sections.map(([y,r])=>new T.Vector2(r,y)),segments,-Math.PI);
+    const {position,uv,normal}=geometry.attributes,rows=sections.length;
+    for(let i=0;i<position.count;i++){
+      const row=i%rows,[y,w,d,z=0]=sections[row];
+      const angle=(Math.floor(i/rows)/segments*2-1)*Math.PI;
+      const x=w*Math.sin(angle),front=Math.cos(angle);
+      position.setXYZ(i,x,y,z+d*front);
+      if(sculpt)sculpt(position,i,x,y,front,uv);
+    }
+    geometry.computeVertexNormals();
+    const n=new T.Vector3(),other=new T.Vector3();
+    for(let i=0;i<rows;i++){
+      const end=i+segments*rows;
+      n.fromBufferAttribute(normal,i).add(other.fromBufferAttribute(normal,end)).normalize();
+      normal.setXYZ(i,n.x,n.y,n.z);normal.setXYZ(end,n.x,n.y,n.z);
+    }
+    const mesh=new T.Mesh(geometry,material);parent.add(mesh);return mesh;
+  }
+  // Capsules overlap both sides of each pivot, including at maximum flexion.
+  function muscle(parent,material,x,y,z,w,h,d){
+    const radius=Math.min(w,h,d)/2;
+    const small=Math.max(w,h,d)<.14;
+    const geometry=new T.CapsuleGeometry(radius,h-2*radius,small?4:6,small?16:24);
+    const mesh=new T.Mesh(geometry,material);
+    mesh.position.set(x,y,z);mesh.scale.set(w/(2*radius),1,d/(2*radius));parent.add(mesh);
     return mesh;
   }
   const handFinishes=new Map();
@@ -1611,138 +1651,307 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     }
     const thumb=oval(group,handSkin,side*.047,.008,.021,.033,.061,.030);thumb.rotation.z=side*-.6;mergePart(group);bakeFingerAO(group);return group;
   }
-  function rigidArm(root,side,uniform,gear,view=false){
-    const upper=new T.Group(),lower=new T.Group(),upperLength=view?.44:.39,lowerLength=view?.42:.38;root.add(upper,lower);
-    upper.name=side<0?'rightUpper':'leftUpper';lower.name=side<0?'rightLower':'leftLower';
-    oval(upper,uniform,0,-upperLength*.49,0,view?.145:.166,upperLength+.05,view?.145:.173);
-    oval(upper,gear,0,-upperLength*.19,.014,view?.15:.179,.10,view?.15:.18);
-    oval(lower,uniform,0,-lowerLength*.40,0,view?.127:.142,lowerLength*.88,view?.13:.145);
-    for(const y of [-.06,-.14,-.21]){const fold=oval(lower,uniform,0,y,-.001,view?.131:.145,.024,view?.139:.151);fold.rotation.z=side*.08;}
-    tube(lower,gloveMat,0,-lowerLength+.028,0,view?.055:.059,.07);
-    oval(lower,gear,0,-.045,-.058,.095,.095,.025);mergePart(upper);mergePart(lower);
-    const hand=view?makeHand(root,side):new T.Group();
-    if(!view){
-      // A closed glove for third person, avoiding the close-up finger meshes on every bot.
-      root.add(hand);
-      oval(hand,gloveMat,0,0,0,.116,.121,.133);
-      for(let f=0;f<3;f++)detailBox(hand,gloveMat,side*.039,.022-.029*f,.01,.042,.026,.072);
-      oval(hand,gloveMat,-side*.042,.021,.023,.049,.065,.09);
-      mergePart(hand);
+  function viewArm(side){
+    const upper=new T.Group(),lower=new T.Group(),upperLength=.44,lowerLength=.42;
+    viewArmsRoot.add(upper,lower);
+    oval(upper,viewFabric,0,-upperLength*.49,0,.145,upperLength+.05,.145);
+    oval(upper,knuckleMat,0,-upperLength*.19,.014,.15,.10,.15);
+    oval(lower,viewFabric,0,-lowerLength*.40,0,.127,lowerLength*.88,.13);
+    for(const y of [-.06,-.14,-.21])oval(lower,viewFabric,0,y,-.001,.131,.024,.139).rotation.z=side*.08;
+    tube(lower,gloveMat,0,-lowerLength+.028,0,.055,.07);
+    oval(lower,knuckleMat,0,-.045,-.058,.095,.095,.025);mergePart(upper);mergePart(lower);
+    return {upper,lower,hand:makeHand(viewArmsRoot,side),upperLength,lowerLength,side};
+  }
+  function operatorArm(model,side,{uniform,armor,accent}){
+    const upper=new T.Group(),lower=new T.Group(),hand=new T.Group();
+    const prefix=side<0?'right':'left';
+    upper.name=prefix+'Upper';lower.name=prefix+'Lower';hand.name=prefix+'Hand';
+    model.add(upper,lower,hand);
+    // Deltoid, triceps and biceps blend into the elbow at y = -.39.
+    bodySurface(upper,uniform,[[-.446,0,0],[-.43,.045,.045],[-.395,.064,.067],
+      [-.36,.068,.07],[-.312,.067,.071],[-.247,.079,.086,.005],[-.19,.084,.093,.003],
+      [-.133,.085,.092],[-.085,.096,.105],[-.028,.105,.112],[.019,.098,.103],
+      [.058,.075,.079],[.079,.044,.052],[.086,0,0]]);
+    muscle(upper,armor,side*.014,-.015,0,.216,.224,.247);
+    muscle(upper,accent,side*.116,-.037,0,.027,.077,.139);
+    muscle(upper,accent,side*.03,-.034,.118,.098,.032,.02);
+    mergePart(upper,true);
+    bodySurface(lower,uniform,[[-.356,.046,.048],[-.302,.049,.05],[-.24,.054,.056],
+      [-.175,.062,.068],[-.116,.073,.079,-.008],[-.076,.074,.08,-.009],
+      [-.032,.067,.072,-.006],[.005,.064,.064],[.045,.046,.048],[.062,0,0]]);
+    muscle(lower,armor,0,-.02,-.054,.116,.127,.067);
+    bodySurface(lower,gloveMat,[[-.408,0,0],[-.386,.044,.044],[-.34,.054,.054],
+      [-.311,.06,.06],[-.284,.06,.06],[-.277,.051,.052]]);
+    mergePart(lower,true);
+    // Closed grip, with a separate thumb and four curled, overlapping digits.
+    muscle(hand,gloveMat,0,0,0,.105,.126,.118);
+    for(let i=0;i<4;i++){
+      const y=.039-i*.026,z=.012-i*.004;
+      const finger=muscle(hand,gloveMat,side*.041,y,z,.043,.082-i*.006,.029);
+      finger.rotation.x=Math.PI/2;
     }
-    hand.name=side<0?'rightHand':'leftHand';return{upper,lower,hand,upperLength,lowerLength,side};
+    const thumb=muscle(hand,gloveMat,-side*.043,.012,.017,.041,.093,.045);
+    thumb.rotation.set(.63,0,side*.32);
+    mergePart(hand,true);
+  }
+  // Millimetres in the facial plane, with the origin between the eyes.
+  const gaussian=(x,y)=>Math.exp(-x*x-y*y);
+  function faceRelief(x,y){
+    const a=Math.abs(x);
+    const orbit=-8*gaussian((a-36)/22,y/15)+6*gaussian((a-36)/30,(y-17)/10);
+    const cheek=5*gaussian((a-47)/25,(y+23)/15);
+    const bridge=16*gaussian(x/11,(y+15)/32);
+    const nose=20*gaussian(x/13,(y+36)/11)+10*gaussian((a-13)/7,(y+39)/7);
+    return (orbit+cheek+bridge+nose)*.001;
+  }
+  function faceMap(canvas,color=false){
+    const map=new T.CanvasTexture(canvas);
+    if(color)map.colorSpace=T.SRGBColorSpace;
+    pbrTextures.push(map);return map;
+  }
+  function complexion(){
+    const size=512,random=seeded(9017);
+    const skin=document.createElement('canvas'),detail=document.createElement('canvas');
+    skin.width=skin.height=detail.width=detail.height=size;
+    const ctx=skin.getContext('2d'),dc=detail.getContext('2d');
+    const base=ctx.createImageData(size,size),pores=dc.createImageData(size,size);
+    for(let j=0;j<size;j++)for(let i=0;i<size;i++){
+      const x=Math.abs((i/size-.5)*208),y=(.5-j/size)*208,k=(j*size+i)*4;
+      const grain=random()-.5,oil=gaussian(x/21,(y+12)/45);
+      const flush=gaussian((x-48)/25,(y+26)/16)+.6*gaussian(x/16,(y+37)/12);
+      const socket=gaussian((x-36)/28,(y-4)/13);
+      const lid=(x-36)/18,crease=gaussian(lid*.88,(y-10+5*lid*lid)/1.8);
+      const nostril=gaussian((x-10)/4.3,(y+42-.18*(x-10))/2.1);
+      const lash=gaussian(lid,(y-7.5+7*lid*lid-1.6*lid)/1.2);
+      const shade=1-.28*socket-.21*crease-.84*nostril-.21*gaussian(x/19,(y+46)/5)-.36*lash;
+      base.data[k]=(219+14*flush+16*grain)*shade;
+      base.data[k+1]=(158-14*flush+12*grain)*shade;
+      base.data[k+2]=(122-8*flush+9*grain)*shade;
+      pores.data[k]=128+grain*85;pores.data[k+1]=172-57*oil+grain*24;
+      base.data[k+3]=pores.data[k+3]=255;
+    }
+    ctx.putImageData(base,0,0);dc.putImageData(pores,0,0);
+    ctx.translate(size/2,size/2);ctx.scale(size/208,-size/208);
+    for(const s of [-1,1]){
+      for(let i=0;i<430;i++){
+        const t=random(),x=13+49*t,y=14+6*Math.sin(t*2.7)+random()*(7-5*t);
+        ctx.beginPath();ctx.moveTo(s*x,y);
+        ctx.quadraticCurveTo(s*(x+3),y+2,s*(x+4+random()*3),y+4-8*t);
+        ctx.strokeStyle='rgba(42,25,20,.62)';ctx.lineWidth=.48+random()*.48;ctx.stroke();
+      }
+    }
+    const detailMap=faceMap(detail);
+    const material=new T.MeshStandardMaterial({map:faceMap(skin,true),roughness:.86,
+      roughnessMap:detailMap,bumpMap:detailMap,bumpScale:.00012,metalness:0});
+    // Approximate subsurface scattering by wrapping the shadowed sunlight
+    // around the terminator, with a warmer falloff in the red channel.
+    material.onBeforeCompile=shader=>{
+      const lights=T.ShaderChunk.lights_fragment_begin;
+      const directional=lights.indexOf('getDirectionalLightInfo(');
+      if(directional<0)return;
+      const at=lights.indexOf('RE_Direct(',directional);
+      if(at<0)return;
+      const wrap=`{
+        float nl=dot(normal,directLight.direction);
+        float scatter=max(0.,(nl+.42)/1.42)-max(0.,nl);
+        reflectedLight.directDiffuse+=directLight.color*diffuseColor.rgb*
+          vec3(.24,.098,.055)*scatter;
+      }\n`;
+      shader.fragmentShader=shader.fragmentShader.replace('#include <lights_fragment_begin>',lights.slice(0,at)+wrap+lights.slice(at));
+    };
+    return material;
+  }
+  function cornea(){
+    const canvas=document.createElement('canvas');canvas.width=256;canvas.height=128;
+    const ctx=canvas.getContext('2d'),random=seeded(711);
+    ctx.fillStyle='#ded1c1';ctx.fillRect(0,0,256,128);
+    ctx.translate(128,64);
+    ctx.fillStyle='#191913';ctx.beginPath();ctx.arc(0,0,47,0,Math.PI*2);ctx.fill();
+    for(let i=0;i<420;i++){
+      ctx.rotate(Math.PI*2/420);ctx.beginPath();ctx.moveTo(18+random()*5,0);ctx.lineTo(39+random()*5,0);
+      ctx.strokeStyle=random()>.5?'#5e4930':'#937141';ctx.lineWidth=1.6;ctx.stroke();
+    }
+    ctx.fillStyle='#0c0b0c';ctx.beginPath();ctx.arc(0,0,22,0,Math.PI*2);ctx.fill();
+    const shade=ctx.createLinearGradient(0,-38,0,38);
+    shade.addColorStop(0,'rgba(40,18,14,.86)');shade.addColorStop(.68,'rgba(40,18,14,.05)');
+    shade.addColorStop(1,'rgba(72,32,28,.32)');ctx.fillStyle=shade;ctx.fillRect(-128,-64,256,128);
+    ctx.fillStyle='#fff9eb';ctx.beginPath();ctx.arc(-17,-14,6,0,Math.PI*2);ctx.fill();
+    return new T.MeshStandardMaterial({map:faceMap(canvas,true),roughness:.22,envMapIntensity:.55});
+  }
+  const faceSkin=complexion(),eyeGlass=cornea();
+  function sculptFace(){
+    const face=new T.Group();
+    const skull=[[-.135,0,0,.047],[-.13,.034,.039,.045],[-.115,.054,.064,.029],
+      [-.095,.071,.085,.014],[-.078,.081,.099,.003]];
+    for(let y=-64;y<=56;y+=4)skull.push([y*.001,.095,.113,-.006]);
+    skull.push([.085,.087,.104,-.011],[.112,.065,.082,-.015],[.132,.033,.048,-.015],[.139,0,0,-.015]);
+    bodySurface(face,faceSkin,skull,96,(p,i,x,y,front,uv)=>{
+      if(front>0)p.setZ(i,p.getZ(i)+faceRelief(x*1000,y*1000));
+      uv.setXY(i,.5+x/.208,.5+y/.208);
+    });
+    for(const side of [-1,1]){
+      // Convex, almond-shaped corneal patch. The upper and lower margins follow
+      // the socket and taper to the same point at each corner.
+      const eye=new T.PlaneGeometry(1,1,24,10),{position:p,uv}=eye.attributes;
+      for(let i=0;i<p.count;i++){
+        const u=uv.getX(i)*2-1,v=uv.getY(i),span=1-u*u;
+        const x=side*36+u*17,y=side*u*1.6+span*(v*13-5.8);
+        const z=.113*Math.sqrt(1-(x/95)**2)-.006+faceRelief(x,y);
+        p.setXYZ(i,x*.001,y*.001,z+.0013+.005*span*Math.sin(v*Math.PI));
+        uv.setXY(i,.5+.49*u,.5+y/18);
+      }
+      eye.computeVertexNormals();face.add(new T.Mesh(eye,eyeGlass));
+    }
+    mergePart(face,true);return face;
+  }
+  const faceTemplate=sculptFace(),balaclava=fieldFabric(0x202634);
+  const skinTones={VEIL:0xfff1e8,RUSH:0xc2a68e,ECHO:0xf7dfc3};
+  const faces={};
+  for(const [agent,tint] of Object.entries(skinTones)){
+    const face=faceTemplate.clone(true),skin=faceSkin.clone();
+    skin.color.setHex(tint);skin.onBeforeCompile=faceSkin.onBeforeCompile;
+    for(const mesh of face.children)if(mesh.material===faceSkin)mesh.material=skin;
+    faces[agent]=face;
   }
   function operatorHead(team,agent){
     const {uniform,armor,accent,lights}=kits[team],head=new T.Group();
-    head.name='head';head.position.set(0,.63,.016);head.scale.set(.91,.97,.94);
+    head.name='head';head.position.set(0,.625,.019);
+    head.add(faces[agent].clone(true));
     const color=lights[agent];
-    const light=new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:1.75,roughness:.22,metalness:.25});
-    oval(head,bootMat,0,-.015,0,.302,.35,.313);
-    if(agent==='VEIL'){
-      // Draped hood, projecting brow and a continuous slit.
-      tailoredPart(head,uniform,.99,[[.17,-.17],[.178,-.119],[.164,-.084],[.181,.041],
-        [.172,.118],[.126,.181],[.058,.214],[0,.22]]).position.z=-.028;
-      oval(head,uniform,0,-.156,-.045,.406,.156,.329);
-      for(const s of [-1,1]){
-        oval(head,uniform,s*.144,-.015,.043,.083,.32,.184).rotation.z=s*.16;
-        armorPlate(head,uniform,s*.073,.105,.122,.179,.077,.102).rotation.z=-s*.25;
-      }
-    }else{
-      const dome=new T.Mesh(new T.SphereGeometry(.18,20,10,0,Math.PI*2,0,Math.PI*.56),agent==='RUSH'?uniform:armor);
-      dome.position.set(0,.039,-.012);dome.scale.set(.98,1,1.055);head.add(dome);
-      armorPlate(head,armor,0,.086,.14,.322,.067,.092).rotation.x=.17;
-      for(const s of [-1,1]){
-        detailBox(head,bootMat,s*.156,.036,-.006,.052,.044,.192);
-        if(agent==='RUSH'){
-          detailBox(head,accent,s*.049,.191,.013,.028,.044,.18).rotation.x=.12;
-          armorPlate(head,armor,s*.134,-.046,.026,.067,.175,.132).rotation.z=-s*.28;
-        }else{
-          tube(head,bootMat,s*.165,-.026,0,.085,.065).rotation.z=Math.PI/2;
-          tube(head,accent,s*.2,-.026,0,.05,.014).rotation.z=Math.PI/2;
-        }
-      }
-      if(agent==='ECHO'){
-        detailBox(head,bootMat,.162,.083,-.084,.019,.214,.02).rotation.x=-.22;
-        armorPlate(head,uniform,0,.13,.127,.106,.083,.048);
-      }
+    const light=new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:1.55,roughness:.23});
+    // The mask follows the jaw, then rises over the temples but leaves the
+    // bridge, nose, cheeks and eyes open. Fold the upper edge back inwards.
+    const wrap=agent==='VEIL'?uniform:balaclava;
+    bodySurface(head,balaclava,[[-.162,.069,.08,-.013],[-.14,.068,.096,.006],[-.122,.076,.109,.008],
+      [-.097,.088,.12,.006],[-.088,.09,.116,.005],[-.08,.093,.122,.005],[-.063,.099,.125,.003],
+      [-.056,.101,.127,.002],[-.052,.101,.126,.002],[-.051,.095,.113,0]],48,(p,i,x,y,front)=>{
+      const rise=T.MathUtils.smoothstep(y,-.115,-.05);
+      p.setY(i,y+rise*(.035*(1-Math.max(0,front)**5)+.011*Math.max(0,-front)));
+      p.setZ(i,p.getZ(i)-.012*rise*Math.max(0,front));
+    });
+    const shroud=new T.LatheGeometry([[-.107,.071],[-.081,.089],[-.059,.098],[-.03,.105],
+      [.02,.112],[.075,.111],[.105,.09]].map(([y,r])=>new T.Vector2(r,y)),40,.91,2*Math.PI-1.82);
+    const edge=shroud.attributes.position;
+    for(let i=0;i<edge.count;i++){
+      const y=edge.getY(i),f=1-T.MathUtils.smoothstep(Math.abs(y-.004),.008,.06);
+      edge.setX(i,edge.getX(i)*(1-.065*f));
     }
-    armorPlate(head,visorMat,0,.001,.137,.293,.098,.064);
-    armorPlate(head,armor,0,-.097,.12,.199,.115,.076,.64).rotation.x=.22;
-    for(const y of [-.118,-.09])detailBox(head,bootMat,0,y,.163,.089,.012,.012);
-    if(agent==='VEIL')armorPlate(head,light,0,.004,.175,.247,.026,.012);
+    shroud.computeVertexNormals();
+    const hood=new T.Mesh(shroud,wrap);hood.scale.z=1.25;hood.position.z=-.01;head.add(hood);
+    const shell=agent==='ECHO'?armor:uniform;
+    bodySurface(head,shell,[[.04,.113,.139,-.009],[.044,.125,.15,-.009],[.06,.126,.151,-.009],
+      [.092,.118,.139,-.009],[.124,.097,.117,-.011],[.145,.066,.081,-.011],
+      [.154,.035,.043,-.011],[.157,0,0,-.011]],48,(p,i,x,y,front)=>{
+      p.setY(i,y-.079*T.MathUtils.smoothstep(1-front,.16,1.35)*(1-T.MathUtils.smoothstep(y,.04,.113)));
+    });
+    // Raised optics retain each silhouette and IFF colour without hiding the face.
+    armorPlate(head,armor,0,.067,.112,.196,.039,.058);
+    armorPlate(head,visorMat,0,.063,.133,.189,.039,.036);
+    if(agent==='VEIL')armorPlate(head,light,0,.064,.155,.16,.012,.008);
     for(const s of [-1,1]){
-      if(agent==='RUSH')armorPlate(head,light,s*.068,0,.175,.112,.032,.013).rotation.z=s*.27;
-      if(agent==='ECHO'){
-        armorPlate(head,light,s*.082,0,.174,.102,.017,.012);
-        tube(head,light,s*.043,0,.185,.032,.012).rotation.x=Math.PI/2;
-        tube(head,visorMat,s*.043,0,.194,.019,.008).rotation.x=Math.PI/2;
+      if(agent!=='VEIL')muscle(head,armor,s*.11,-.004,-.02,.043,.125,.097);
+      if(agent==='RUSH'){
+        armorPlate(head,light,s*.042,.063,.155,.077,.014,.008).rotation.z=s*.21;
+        detailBox(head,accent,s*.039,.143,.029,.021,.015,.1).rotation.x=.23;
+      }else if(agent==='ECHO'){
+        tube(head,light,s*.035,.066,.157,.021,.012).rotation.x=Math.PI/2;
+        tube(head,visorMat,s*.035,.066,.164,.012,.007).rotation.x=Math.PI/2;
+        tube(head,bootMat,s*.127,-.017,-.022,.052,.04).rotation.z=Math.PI/2;
+        tube(head,accent,s*.149,-.017,-.022,.033,.009).rotation.z=Math.PI/2;
+      }else{
+        muscle(head,uniform,s*.099,-.059,-.015,.052,.206,.149).rotation.z=-s*.12;
       }
-      detailBox(head,light,s*.145,.005,.14,.012,.019,.06).rotation.y=-s*.58;
+      muscle(head,armor,s*.103,.04,.078,.028,.112,.026).rotation.x=1.29;
+      detailBox(head,accent,s*.123,.028,.007,.013,.018,.087);
     }
-    armorPlate(head,accent,0,.043,agent==='VEIL'?-.205:-.187,.153,.029,.017);
-    mergePart(head);return head;
+    if(agent==='ECHO')detailBox(head,bootMat,.126,.06,-.061,.012,.18,.012).rotation.x=-.24;
+    armorPlate(head,accent,0,.046,-.158,.103,.015,.012);
+    mergePart(head,true);return head;
   }
-  const thighLength=.42,shinLength=.415;
+  const thighLength=.447,shinLength=.438;
   function buildOperatorTemplate(team){
     const model=new T.Group(),{uniform,armor,accent}=kits[team];
     const torso=new T.Group();torso.name='torso';torso.position.y=1.12;model.add(torso);
-    tailoredPart(model,uniform,.75,[[0,.829],[.14,.84],[.204,.879],[.215,.955],[.194,1.022],[.178,1.127],[0,1.157]]);
-    tube(model,bootMat,0,1.015,0,.224,.082).scale.z=.172;
-    armorPlate(model,armor,0,1.017,.17,.096,.06,.021);
+    // Pelvis, iliac crest and lumbar region overlap the mobile rib cage.
+    bodySurface(model,uniform,[[.824,0,0],[.835,.102,.074],[.861,.157,.109,-.011],
+      [.901,.193,.135,-.015],[.952,.208,.148,-.014],[1.003,.202,.143,-.007],
+      [1.046,.191,.132],[1.114,.176,.121],[1.184,.175,.115],[1.21,0,0]]);
+    bodySurface(model,bootMat,[[.998,.202,.151],[1.006,.212,.158],[1.067,.203,.151],[1.076,.186,.141]]);
+    armorPlate(model,armor,0,1.036,.163,.084,.046,.019);
     for(const s of [-1,1]){
-      detailBox(model,bootMat,s*.208,.99,.014,.078,.131,.147);
-      detailBox(model,armor,s*.111,1.015,.15,.037,.09,.028).rotation.y=s*.37;
+      armorPlate(model,bootMat,s*.197,1.003,-.012,.135,.117,.059).rotation.y=s*1.52;
+      detailBox(model,armor,s*.11,1.035,.13,.031,.077,.022).rotation.y=s*.42;
     }
-    // The lower lames ride on the belt while the chest plate pivots at the spine.
-    for(let i=0;i<2;i++)armorPlate(model,armor,0,1.085+i*.067,.14+i*.009,.345+i*.03,.076,.064,.94);
-    mergePart(model);
-    tailoredPart(torso,uniform,.69,[[.184,-.065],[.203,.021],[.205,.112],[.246,.221],
-      [.25,.317],[.212,.371],[.113,.423],[0,.437]]);
-    oval(torso,bootMat,0,.425,0,.237,.235,.223);
-    oval(torso,armor,0,.393,-.022,.371,.12,.284);
-    armorPlate(torso,bootMat,0,.218,.115,.446,.357,.132);
-    armorPlate(torso,armor,0,.235,.176,.394,.261,.067);
-    armorPlate(torso,accent,0,.295,.212,.242,.038,.012);
+    for(let i=0;i<2;i++)armorPlate(model,armor,0,1.107+i*.056,.12+i*.01,.281+i*.024,.056,.053,.94);
+    mergePart(model,true);
+
+    // V-shaped rib cage, paired pectorals, sloping trapezius and collarbones.
+    bodySurface(torso,uniform,[[-.072,.174,.119],[-.009,.181,.126],[.052,.186,.13],
+      [.113,.198,.136],[.178,.212,.147],[.23,.237,.152],[.27,.249,.152],
+      [.316,.251,.139],[.351,.24,.122],[.378,.214,.105],[.403,.159,.094],
+      [.435,.103,.08],[.46,.081,.071],[.477,0,0]],40);
     for(const s of [-1,1]){
-      detailBox(torso,bootMat,s*.156,.353,.028,.072,.089,.307).rotation.x=.19;
-      detailBox(torso,accent,s*.153,.345,.175,.057,.062,.025);
+      muscle(torso,uniform,s*.101,.262,.111,.21,.177,.104).rotation.z=s*.12;
+      muscle(torso,uniform,s*.114,.352,.091,.055,.216,.063).rotation.z=-s*1.39;
+    }
+    bodySurface(torso,balaclava,[[.372,.125,.11],[.414,.102,.092],[.453,.084,.083],
+      [.495,.079,.084,.003],[.541,.083,.086,.009],[.574,.081,.082,.014],[.593,0,0]]);
+    bodySurface(torso,bootMat,[[.379,.134,.122],[.402,.128,.116],[.418,.113,.103],[.42,.09,.082]]);
+    // Fitted carrier with separate webbing, ballistic insert and magazine flaps.
+    bodySurface(torso,bootMat,[[.021,.18,.129],[.045,.201,.152],[.112,.215,.163],
+      [.179,.229,.173],[.251,.225,.178],[.296,.205,.168],[.336,.168,.143],[.348,.141,.113]]);
+    armorPlate(torso,armor,0,.237,.17,.312,.194,.044,.91).rotation.x=.095;
+    armorPlate(torso,accent,0,.283,.198,.194,.026,.009);
+    for(const s of [-1,1]){
+      // A curved webbing loop connects the front plate to the top of the pack.
+      const strap=bodySurface(torso,bootMat,[[-.162,.029,.016,-.299],[-.143,.031,.018,-.368],
+        [-.084,.032,.018,-.398],[.004,.032,.018,-.412],[.088,.032,.018,-.397],
+        [.123,.032,.018,-.366],[.154,.032,.018,-.293],[.157,.032,.018,-.258]],20);
+      strap.position.x=s*.147;strap.rotation.x=Math.PI/2;
+      armorPlate(torso,accent,s*.147,.334,.159,.05,.034,.014).rotation.x=-.44;
       for(let j=0;j<2;j++){
-        const x=s*(.046+j*.094);
-        detailBox(torso,bootMat,x,.1,.196,.085,.154,.094);
-        armorPlate(torso,armor,x,.143,.241,.077,.06,.02);
+        const x=s*(.041+j*.083),z=.167-j*.022;
+        armorPlate(torso,bootMat,x,.1,z,.071,.128,.064,.99).rotation.y=s*j*.28;
+        armorPlate(torso,armor,x,.133,z+.034,.064,.046,.013).rotation.y=s*j*.28;
       }
     }
-    // Radio pack, compression straps and rear identification panel.
-    armorPlate(torso,bootMat,0,.19,-.179,.369,.434,.166);
-    armorPlate(torso,armor,0,.2,-.259,.303,.35,.076);
-    for(const s of [-1,1])detailBox(torso,bootMat,s*.115,.194,-.29,.032,.382,.036);
-    armorPlate(torso,accent,0,.275,-.305,.183,.068,.018);
-    for(let i=0;i<3;i++)detailBox(torso,bootMat,0,.104+i*.036,-.303,.15,.016,.018);
-    mergePart(torso);
+    armorPlate(torso,bootMat,0,.184,-.183,.319,.401,.143);
+    armorPlate(torso,armor,0,.19,-.25,.27,.325,.064);
+    for(const s of [-1,1])detailBox(torso,bootMat,s*.104,.187,-.278,.028,.34,.032);
+    armorPlate(torso,accent,0,.268,-.288,.156,.054,.018);
+    for(let i=0;i<3;i++)detailBox(torso,bootMat,0,.102+i*.036,-.289,.142,.014,.018);
+    mergePart(torso,true);
+
     for(const s of [-1,1]){
       const prefix=s<0?'right':'left',hip=new T.Group(),knee=new T.Group(),foot=new T.Group();
       hip.name=prefix+'Hip';knee.name=prefix+'Knee';foot.name=prefix+'Foot';
-      hip.position.set(s*.115,.89,0);knee.position.y=-thighLength;foot.position.y=-shinLength;
+      hip.position.set(s*.101,.94,0);knee.position.y=-thighLength;foot.position.y=-shinLength;
       model.add(hip);hip.add(knee);knee.add(foot);
-      tailoredPart(hip,uniform,1.09,[[0,-.443],[.075,-.413],[.083,-.359],[.097,-.31],
-        [.094,-.292],[.104,-.269],[.108,-.14],[.109,-.061],[.1,.015],[.075,.055],[0,.069]]);
-      detailBox(hip,bootMat,s*.091,-.19,0,.056,.177,.153);
-      detailBox(hip,armor,s*.12,-.151,0,.022,.071,.156);
-      tube(hip,bootMat,0,-.331,0,.103,.041).scale.z=.112;mergePart(hip);
-      tailoredPart(knee,uniform,1.1,[[.068,-.341],[.079,-.26],[.074,-.25],[.085,-.228],
-        [.082,-.208],[.089,-.152],[.08,-.06],[.073,.018],[0,.047]]);
-      oval(knee,bootMat,0,-.039,.028,.179,.204,.186);
-      armorPlate(knee,armor,0,-.036,.105,.15,.172,.055,.68).rotation.x=-.12;
-      armorPlate(knee,accent,0,.003,.138,.101,.022,.01);
-      tube(knee,bootMat,0,-.332,0,.087,.14).scale.z=.096;mergePart(knee);
-      oval(foot,bootMat,0,-.018,.043,.176,.161,.291);
-      detailBox(foot,bootMat,0,-.073,.052,.165,.044,.278);
-      armorPlate(foot,armor,0,-.032,.153,.151,.069,.077);mergePart(foot);
-      const arm=rigidArm(model,s,uniform,armor);
-      const pad=new T.Group();arm.upper.add(pad);
-      oval(pad,armor,s*.016,-.05,0,.214,.207,.239);
-      armorPlate(pad,accent,s*.119,-.062,0,.157,.102,.026).rotation.y=s*Math.PI/2;
-      detailBox(pad,accent,s*.032,-.065,.114,.121,.047,.025);
-      mergePart(pad);
+      bodySurface(hip,uniform,[[-.507,0,0],[-.488,.053,.059],[-.455,.073,.074],
+        [-.413,.077,.081],[-.374,.079,.084],[-.317,.086,.098,.004],
+        [-.239,.098,.115,.005],[-.173,.105,.124],[-.106,.108,.13,-.007],
+        [-.046,.111,.131,-.011],[.015,.104,.123,-.008],[.057,.083,.094],[.09,0,0]]);
+      armorPlate(hip,bootMat,s*.101,-.203,.004,.137,.147,.05).rotation.y=s*1.48;
+      armorPlate(hip,armor,s*.127,-.17,.007,.123,.052,.016).rotation.y=s*1.48;
+      bodySurface(hip,bootMat,[[-.377,.08,.087],[-.369,.084,.093],[-.342,.089,.098],[-.337,.084,.094]]);
+      mergePart(hip,true);
+      // Rounded patella and calf with its maximum girth behind the tibia.
+      bodySurface(knee,uniform,[[-.428,.052,.054],[-.355,.053,.061],[-.288,.058,.068,-.006],
+        [-.232,.069,.081,-.012],[-.175,.079,.092,-.018],[-.136,.081,.093,-.018],
+        [-.092,.075,.086,-.009],[-.055,.072,.077],[-.012,.076,.08],
+        [.018,.072,.075],[.052,.049,.055],[.073,0,0]]);
+      muscle(knee,bootMat,0,-.012,.043,.158,.183,.124);
+      armorPlate(knee,armor,0,-.015,.097,.128,.138,.047,.73).rotation.x=-.14;
+      armorPlate(knee,accent,0,.016,.123,.085,.015,.008);
+      bodySurface(knee,bootMat,[[-.476,.052,.061],[-.422,.063,.071],[-.362,.067,.074],
+        [-.324,.071,.081],[-.301,.075,.084],[-.292,.056,.066]]);
+      mergePart(knee,true);
+      muscle(foot,bootMat,0,-.007,.001,.137,.156,.155);
+      muscle(foot,bootMat,0,-.036,.066,.148,.253,.099).rotation.x=Math.PI/2;
+      detailBox(foot,bootMat,0,-.077,.059,.144,.036,.256);
+      muscle(foot,armor,0,-.044,.149,.136,.078,.09);
+      mergePart(foot,true);
+      operatorArm(model,s,kits[team]);
     }
     return model;
   }
@@ -1877,7 +2086,7 @@ function instanceOperatorObject(object,actor){
     torso.updateMatrix();mount.updateMatrix();
     for(const arm of operator.arms){
       const right=arm.side<0;
-      shoulderVec.set(arm.side*.247,.322,0).applyMatrix4(torso.matrix);
+      shoulderVec.set(arm.side*.231,.343,0).applyMatrix4(torso.matrix);
       wristVec.set(right?-.009:.018,right?-.109:-.057,right?.271:.579).applyMatrix4(mount.matrix);
       poleVec.set(arm.side*(right?.49:.31),1.045,right?-.085:.26);
       solveRigidArm(arm,shoulderVec,wristVec,poleVec);
@@ -1931,7 +2140,7 @@ function instanceOperatorObject(object,actor){
       const side=i?1:-1,travel=side*step*stride,lift=Math.max(0,.25+side*weight)/1.25;
       const recovery=lift*lift*stride,leading=side<0;
       // Keep a minimum stance width when strafing or changing direction.
-      const x=side*Math.max(-.022,.035+side*p.lateral*travel*.16)-sway;
+      const x=side*Math.max(-.008,.049+side*p.lateral*travel*.16)-sway;
       const z=side*.077*(1-stride)+p.forward*travel*.329+p.tuck*(leading?.19:-.25);
       const toe=recovery*(.55-.38*travel)+p.tuck*(leading?.12:.73);
       const height=.095-pelvisY
@@ -1983,7 +2192,7 @@ function instanceOperatorObject(object,actor){
     return fabric;
   }
   const viewArmsRoot=new T.Group();viewScene.add(viewArmsRoot);
-  const viewArms={arms:[rigidArm(viewArmsRoot,-1,viewFabric,knuckleMat,true),rigidArm(viewArmsRoot,1,viewFabric,knuckleMat,true)],targets:[new T.Vector3(),new T.Vector3()]};
+  const viewArms={arms:[viewArm(-1),viewArm(1)],targets:[new T.Vector3(),new T.Vector3()]};
   function updateViewArms(){
     viewArmsRoot.visible=!scoped&&!player.dead;if(!viewArmsRoot.visible)return;gun.updateMatrixWorld(true);bottle.updateMatrixWorld(true);
     if(drinkTime>0){viewArms.targets[0].set(.036,-.04,.012).applyMatrix4(bottle.matrixWorld);viewArms.targets[1].set(-.30,-.60,-.32);}
