@@ -245,7 +245,7 @@ async function boot(){
   return material;
 }
   const stoneMat=pbr('plaster'),capMat=pbr('sandstone',0xD5BF99),brickMat=pbr('sandstone'),woodMat=pbr('wood'),woodBrace=pbr('wood',0xB7A18A);
-  const metalDetail=surfaceMap('steel','rough'),clothDetail=surfaceMap('cloth','nor');
+  const clothDetail=surfaceMap('cloth','nor');
   function weatheredMetal(color,metalness){
     const maps=proceduralSurface('oxide'),s=maps.diff.width;
     const canvas=document.createElement('canvas');canvas.width=canvas.height=s;
@@ -974,8 +974,87 @@ const captureMapShared=new Set(scene.children);
   const lensLamp=new T.Mesh(new T.CircleGeometry(.022,12),new T.MeshBasicMaterial({color:0xffeac4}));
   lensLamp.rotation.y=Math.PI;lensLamp.position.z=-.077;lampMount.add(lensLamp);
   gunLight.position.copy(sunDir);viewScene.add(gunLight);
-  const gunMetal=new T.MeshStandardMaterial({color:0x25292b,metalness:.92,roughness:.31,roughnessMap:metalDetail,bumpMap:metalDetail,bumpScale:.002,envMapIntensity:1.6}),gunGrip=new T.MeshStandardMaterial({color:0x171a1b,roughness:.91,bumpMap:clothDetail,bumpScale:.003}),gunAccent=new T.MeshStandardMaterial({color:0x858b89,metalness:.9,roughness:.4,envMapIntensity:1.4}),gloveMat=new T.MeshStandardMaterial({color:0x363932,roughness:.93,bumpMap:clothDetail,bumpScale:.004});
-  const gunWood=pbr('gunwood',0xffffff,7);gunWood.roughness=.64;gunWood.metalness=.04;gunWood.normalScale.set(.35,.35);
+  // Bake colour, relief and gloss from the same machining marks. A single set
+  // per finish is shared by the armoury, first-person gun and bot instances.
+  function weaponSurface(kind,seed){
+    const size=512,random=seeded(seed),field=periodicField(random),tau=2*Math.PI;
+    const heights=new Float32Array(size*size),diffuse=new ImageData(size,size),rough=new ImageData(size,size);
+    const metal=kind==='steel'||kind==='alloy';
+    for(let y=0;y<size;y++){
+      const streak=random()-.5;
+      for(let x=0;x<size;x++){
+        const u=x/size,v=y/size,i=y*size+x,k=i*4;
+        const noise=random()-.5,cloud=field(u,v,8)-.5,fine=field(u,v,128)-.5;
+        let h,r,g,b,matte;
+        if(metal){
+          const brush=.55*streak+.45*(field(u,v,8,128)-.5);
+          const shade=216+cloud*25+brush*41+noise*10;
+          r=shade;g=shade+4;b=shade+8;
+          h=brush*.32+noise*.09;matte=(kind==='steel'?104:133)+brush*49+fine*12;
+        }else if(kind==='polymer'){
+          const stipple=field(u,v,128)+noise*.32;
+          r=g=b=208+cloud*24+stipple*34;
+          h=.42*stipple+.1*noise;matte=202+noise*18-stipple*20;
+        }else if(kind==='walnut'){
+          const grain=v+.018*Math.sin(tau*u)+.05*cloud+.009*field(u,v,8,32);
+          const band=Math.sin(tau*grain*17),vein=Math.pow(.5+.5*band,6);
+          const pore=field(u,grain,8,128),tone=28*cloud-44*vein+34*pore+8*noise;
+          r=147+tone;g=77+tone*.76;b=35+tone*.46;
+          h=.13*pore-.085*vein+.03*noise;matte=99+vein*20+cloud*15;
+        }else if(kind==='carbon'){
+          const a=(x+y)/16,bias=(x-y)/16;
+          const over=(Math.floor(a)-Math.floor(bias))&2;
+          const tow=over?a:bias,arc=Math.sin(Math.PI*(tow-Math.floor(tow)));
+          const strand=Math.cos(tau*tow*5);
+          r=g=b=132+arc*59+(over?30:0)+strand*16+noise*10;
+          h=.38*arc+.045*strand;matte=122-37*arc+(over?12:0);
+        }else{
+          // Anti-reflective coating on the two curved scope lenses.
+          r=132+10*cloud;g=194+18*cloud;b=226-12*cloud;h=.004*fine;matte=26+6*cloud;
+        }
+        heights[i]=h;
+        diffuse.data[k]=r;diffuse.data[k+1]=g;diffuse.data[k+2]=b;
+        rough.data[k]=rough.data[k+1]=rough.data[k+2]=matte;
+        diffuse.data[k+3]=rough.data[k+3]=255;
+      }
+    }
+    if(metal){
+      for(let n=0;n<380;n++){
+        const x=random()*size,y=random()*size,slope=(random()-.5)*(n%5?.21:2);
+        const length=4+random()**3*82;
+        for(let j=0;j<length;j++){
+          const i=((y+j*slope&511)*size+(x+j&511)),k=i*4;
+          const pressure=Math.sin(Math.PI*j/length)*(.25+.75*random());
+          heights[i]-=.23*pressure;
+          for(let c=0;c<3;c++){diffuse.data[k+c]+=36*pressure;rough.data[k+c]-=53*pressure;}
+        }
+      }
+    }
+    return bakeSurfaceMaps(size,heights,diffuse,rough);
+  }
+  const gunSurfaces={
+    steel:weaponSurface('steel',79),alloy:weaponSurface('alloy',37),
+    polymer:weaponSurface('polymer',932),walnut:weaponSurface('walnut',664),
+    carbon:weaponSurface('carbon',298),glass:weaponSurface('glass',87)
+  };
+  function weaponFinish(kind,color,metalness,relief,coat=0){
+    const options={...gunSurfaces[kind],color,metalness,roughness:1,
+      normalScale:new T.Vector2(relief,relief),envMapIntensity:1.04};
+    const material=coat?new T.MeshPhysicalMaterial({...options,clearcoat:coat,clearcoatRoughness:.2})
+      :new T.MeshStandardMaterial(options);
+    material.userData.finish=kind;
+    return material;
+  }
+  const gunMetal=weaponFinish('steel',0x465668,.91,.26);
+  const gunGrip=weaponFinish('polymer',0x293037,.01,.58);
+  const gunAccent=weaponFinish('alloy',0x929898,.83,.22);
+  const gunWood=weaponFinish('walnut',0xffffff,0,.29,.58);
+  const gunCarbon=weaponFinish('carbon',0x536069,.22,.46,.34);
+  const scopeAlloy=weaponFinish('alloy',0x455158,.81,.21);
+  const lensMat=weaponFinish('glass',0x25535a,.42,.02,1);
+  lensMat.ior=1.53;lensMat.clearcoatRoughness=.055;lensMat.envMapIntensity=2; lensMat.userData.fixedFinish=true;
+  const boreMat=weaponFinish('polymer',0x090c10,0,.1);boreMat.userData.fixedFinish=true;
+  const gloveMat=new T.MeshStandardMaterial({color:0x363932,roughness:.93,bumpMap:clothDetail,bumpScale:.004});
   const sleeveMat=new T.MeshStandardMaterial({color:0x2D6A69,roughness:.9,bumpMap:clothDetail,bumpScale:.002}),handSkin=new T.MeshStandardMaterial({color:0xCE9D81,roughness:.76}),knuckleMat=new T.MeshStandardMaterial({color:0x4C7777,roughness:.73,bumpMap:clothDetail,bumpScale:.001});
   let buildingGun=new T.Group();gun.add(buildingGun);weaponModels.push(buildingGun);
   for(const mat of [gloveMat,knuckleMat]){
@@ -1010,7 +1089,6 @@ const captureMapShared=new Set(scene.children);
       gunBox(.061,.012,.013,0,y+.01,z+offset,gunMetal);
     }
   }
-  const boreMat=new T.MeshStandardMaterial({color:0x080a0c,roughness:.96});
   function muzzle(y,z,r,length){
     // Revolve the crown and inner wall together, with a recessed dark bore.
     const profile=[[r,-length],[r,-.004],[r-.003,0],[r*.57,0],[r*.48,-.004],[r*.48,-length]];
@@ -1053,9 +1131,27 @@ const captureMapShared=new Set(scene.children);
     }
     gunBox(.084,.014,.107,0,y-length*.5*Math.cos(angle),z-length*.5*Math.sin(angle),gunMetal).rotation.x=angle;
   }
+  // Sweep a side profile along X, with a small rolled edge around each cheek.
+  // Points are [z,y] in the same space as the hand anchors and moving parts.
+  function gunProfile(points,width,material,bevel=.004){
+    const outline=new T.Shape(points.map(([z,y])=>new T.Vector2(-z,y)));
+    outline.closePath();
+    const geometry=new T.ExtrudeGeometry(outline,{depth:width-2*bevel,bevelSize:bevel,
+      bevelThickness:bevel,bevelSegments:2,steps:1});
+    geometry.translate(0,0,bevel-width/2);geometry.rotateY(Math.PI/2);
+    return gunMesh(geometry,material,0,0,0);
+  }
+  function guardLoop(y,z){
+    const guard=gunMesh(new T.TorusGeometry(.032,.005,7,24),gunMetal,0,y,z);
+    guard.rotation.y=Math.PI/2;guard.scale.x=1.46;
+    gunBox(.01,.034,.01,0,y+.004,z-.007,gunMetal).rotation.x=.26;
+  }
   let sniperBolt,pistolSlide;
   // AK receiver, dust cover, curved magazine, gas tube, sights and wooden furniture.
-  gunBox(.115,.13,.37,0,.008,-.055,gunMetal);gunCylinder(.052,.39,0,.076,-.07,gunMetal);gunBox(.095,.06,.31,0,-.062,-.1,gunMetal);
+  gunProfile([[.123,.064],[-.209,.064],[-.242,.042],[-.23,-.047],
+    [-.18,-.07],[-.055,-.068],[-.026,-.09],[.038,-.086],[.125,-.04]],.105,gunMetal,.006);
+  gunCylinder(.049,.385,0,.074,-.069,gunMetal);
+  for(const s of [-1,1])gunBox(.011,.013,.302,s*.052,.053,-.057,gunMetal);
   gunCylinder(.021,.62,0,.029,-.56,gunMetal);gunCylinder(.018,.29,0,.081,-.4,gunMetal);
   const handguard=gunOval(.13,.13,.24,0,-.008,-.35,gunWood);gunOval(.092,.052,.22,0,.078,-.35,gunWood);
   for(let i=0;i<6;i++){gunBox(.012,.021,.02,-.068,.005,-.265-i*.029,gunGrip);gunBox(.012,.021,.02,.068,.005,-.265-i*.029,gunGrip);}
@@ -1067,8 +1163,7 @@ const captureMapShared=new Set(scene.children);
   const triggerGuard=new T.Mesh(new T.TorusGeometry(.037,.006,7,18),gunMetal);triggerGuard.rotation.y=Math.PI/2;triggerGuard.scale.x=1.35;triggerGuard.position.set(0,-.11,-.006);buildingGun.add(triggerGuard);
   muzzle(.029,-.925,.029,.056);
   batchMeshes(buildingGun.children.filter(mesh=>mesh.isMesh),buildingGun);
-  // Keep the small close-up details out of the instanced third-person rifles.
-  const akDetail=assembly('AK furniture',()=>{
+  assembly('AK furniture',()=>{
     picatinnyRail(.131,-.007,10);
     rearSight(.143,-.195);
     gunBox(.006,.026,.008,0,.101,-.79,gunMetal);
@@ -1103,30 +1198,52 @@ const captureMapShared=new Set(scene.children);
   for(let i=1;i<5;i++){
     buildingGun=new T.Group();buildingGun.visible=false;gun.add(buildingGun);weaponModels.push(buildingGun);
     if(i===1){
-      gunBox(.108,.115,.36,0,.018,-.04,gunMetal);gunCylinder(.026,.71,0,.052,-.575);gunCylinder(.023,.59,0,-.013,-.51,gunAccent);gunCylinder(.031,.035,0,.052,-.94,gunMetal);
-      gunOval(.115,.108,.22,0,-.02,-.43,gunWood);for(let j=0;j<8;j++)gunBox(.119,.009,.012,0,-.029,-.35-j*.023,gunGrip);
-      const stock=gunOval(.105,.154,.31,0,-.024,.277,gunWood);stock.rotation.x=-.12;gunBox(.113,.151,.025,0,-.023,.432,gunGrip);
-      const grip=gunOval(.078,.17,.08,0,-.12,.102,gunWood);grip.rotation.x=-.4;gunBox(.014,.02,.02,0,.089,-.88,gunAccent);
-      gunBox(.008,.034,.10,.058,.018,-.03,gunAccent);
+      // The M8 has a rounded spine, a scalloped loading gate and ribbed fore-end.
+      gunProfile([[.138,.048],[.096,.072],[-.208,.072],[-.23,.045],[-.211,-.029],
+        [-.07,-.044],[.089,-.039],[.136,-.014]],.089,gunMetal,.007);
+      gunCylinder(.041,.35,0,.043,-.043);
+      gunCylinder(.026,.69,0,.052,-.565);gunCylinder(.022,.59,0,-.013,-.51,gunMetal);
+      muzzle(.052,-.94,.029,.045);
+      gunCylinder(.029,.031,0,-.013,-.802);
+      gunBox(.044,.045,.02,0,.019,-.79,gunMetal);
+      gunCylinder(.051,.225,0,-.018,-.43,gunWood);
+      for(let j=0;j<9;j++)gunCylinder(.053,.009,0,-.018,-.343-j*.022,gunGrip);
+      gunProfile([[.092,.022],[.178,.016],[.238,.041],[.42,.041],[.42,-.092],
+        [.264,-.06],[.173,-.045],[.129,-.056],[.097,-.038]],.084,gunWood,.008);
+      gunBox(.103,.147,.024,0,-.026,.437,gunGrip);
+      pistolGrip(-.122,.095,-.34,.173);guardLoop(-.073,-.015);
+      gunBox(.012,.017,.024,0,.085,-.877,gunAccent);
+      gunBox(.008,.034,.117,.045,.027,-.062,boreMat);
+      gunBox(.009,.026,.097,.046,.026,-.058,gunAccent);
+      for(const s of [-1,1]){
+        for(const z of [.054,-.135])pin(s*.046,-.008,z,.006,gunAccent);
+        gunBox(.006,.009,.18,s*.028,-.017,-.266,gunMetal);
+      }
+      rearSight(.087,.054);
     }else if(i===2){
       // Bolt-action receiver, fluted barrel and an actual cylindrical optic.
-      gunOval(.135,.11,.50,0,-.022,-.04,sleeveMat);gunBox(.12,.064,.43,0,.032,-.085,gunMetal);gunCylinder(.030,.31,0,.065,-.12);
+      gunProfile([[.184,.007],[.123,.035],[-.245,.029],[-.30,-.025],[-.19,-.072],
+        [-.067,-.076],[.101,-.044],[.17,-.05]],.106,gunCarbon,.006);
+      gunProfile([[.12,.068],[-.245,.068],[-.30,.04],[-.273,.004],[.116,.003]],.096,scopeAlloy);gunCylinder(.030,.31,0,.065,-.12);
       gunCylinder(.022,.71,0,.059,-.622);
       for(let j=0;j<10;j++){
         const a=j*Math.PI/5;
         gunCylinder(.003,.50,.021*Math.cos(a),.059+.021*Math.sin(a),-.615);
       }
       gunCylinder(.035,.06,0,.059,-.292);
-      shapedStock(.129,.492,.093,sleeveMat);gunBox(.126,.16,.025,0,-.032,.50,gunGrip);
+      shapedStock(.129,.492,.093,gunCarbon);gunBox(.126,.16,.025,0,-.032,.50,gunGrip);
       gunBox(.105,.037,.232,0,.059,.346,gunGrip);
       for(const z of [.252,.443])for(const side of [-1,1])pin(side*.056,.015,z,.009);
       pistolGrip(-.115,.10,-.25,.16);gunBox(.080,.12,.14,0,-.124,-.12,gunMetal);
-      gunCylinder(.044,.37,0,.19,-.24,gunMetal);gunCylinder(.066,.112,0,.19,-.47,gunMetal);gunCylinder(.049,.076,0,.19,-.023,gunGrip);
+      gunCylinder(.041,.37,0,.19,-.24,scopeAlloy);
+      const bell=new T.LatheGeometry([[.041,0],[.041,.025],[.064,.086],[.067,.096],[.067,.145],[.059,.145],[.058,.136]].map(([r,h])=>new T.Vector2(r,h)),40);
+      gunMesh(bell,scopeAlloy,0,.19,-.383).rotation.x=-Math.PI/2;
+      gunCylinder(.049,.076,0,.19,-.023,gunGrip);
       for(const z of [-.40,-.055]){const ring=new T.Mesh(new T.TorusGeometry(.048,.008,8,24),gunAccent);ring.position.set(0,.19,z);buildingGun.add(ring);gunBox(.055,.054,.037,0,.11,z,gunMetal);}
-      const lensMat=new T.MeshStandardMaterial({color:0x172f31,metalness:.88,roughness:.08,envMapIntensity:2});gunCylinder(.056,.006,0,.19,-.528,lensMat);gunOval(.077,.077,.016,0,.19,.016,lensMat);
+      gunOval(.118,.118,.017,0,.19,-.519,lensMat);gunOval(.078,.078,.016,0,.19,.018,lensMat);
       const turret=gunCylinder(.026,.042,0,.244,-.23,gunGrip);turret.rotation.x=0;const sideTurret=gunCylinder(.023,.033,.057,.193,-.23,gunGrip);sideTurret.rotation.z=Math.PI/2;sideTurret.rotation.x=0;
       picatinnyRail(.096,-.169,16);
-      muzzle(.059,-1.052,.036,.076);
+      muzzle(.059,-1.04,.036,.064);
       for(const z of [-.988,-1.005,-1.022])gunCylinder(.038,.006,0,.059,z,gunMetal);
       for(const z of [-.394,-.066]){
         gunBox(.063,.044,.035,0,.128,z,gunMetal);
@@ -1151,31 +1268,55 @@ const captureMapShared=new Set(scene.children);
         gunOval(.046,.046,.046,.147,-.046,.037,gunGrip);
       });
       sniperBolt.position.y=.065;
-      gunBox(.095,.05,.22,0,.009,-.36,sleeveMat);
+      gunProfile([[-.249,.026],[-.472,.027],[-.455,-.019],[-.281,-.042]],.095,gunCarbon);
       for(const side of [-1,1])for(let j=0;j<6;j++)gunBox(.008,.02,.014,side*.048,.01,-.29-j*.03,gunGrip);
       const guard=gunMesh(new T.TorusGeometry(.031,.005,7,20),gunMetal,0,-.093,.006);
       guard.rotation.y=Math.PI/2;guard.scale.x=1.5;
       gunBox(.011,.04,.011,0,-.086,.008,gunMetal).rotation.x=.3;
     }else if(i===3){
-      gunBox(.118,.134,.33,0,.005,-.03,gunMetal);gunBox(.105,.115,.19,0,.005,-.30,gunGrip);gunCylinder(.02,.21,0,.026,-.52);gunCylinder(.027,.044,0,.026,-.616,gunMetal);
-      gunBox(.07,.225,.10,0,-.16,-.165,gunMetal);gunBox(.107,.105,.22,0,-.003,.24,gunGrip);gunBox(.037,.05,.08,0,.088,-.08,gunAccent);
-      gunBox(.025,.045,.03,0,.091,-.45,gunAccent);for(let j=0;j<7;j++)gunBox(.112,.009,.016,0,.09,-.04-j*.033,gunGrip);
-      const grip=gunOval(.079,.175,.095,0,-.14,.092,gunGrip);grip.rotation.x=-.25;
+      // Vector: offset lower housing and open, two-strut folding stock.
+      gunProfile([[.133,.06],[-.291,.06],[-.329,.027],[-.311,-.024],[-.208,-.026],
+        [-.183,-.052],[-.071,-.056],[-.043,-.03],[.108,-.038],[.132,-.016]],.091,gunGrip,.006);
+      gunProfile([[-.063,-.017],[-.222,-.014],[-.215,-.112],[-.139,-.159],
+        [-.082,-.136]],.085,gunGrip);
+      gunProfile([[-.128,-.109],[-.207,-.102],[-.177,-.301],[-.108,-.293]],.059,gunMetal);
+      gunBox(.074,.017,.089,0,-.299,-.143,gunGrip).rotation.x=.13;
+      pistolGrip(-.123,.074,-.20,.17);guardLoop(-.071,-.018);
+      gunCylinder(.02,.245,0,.026,-.471);muzzle(.026,-.63,.028,.05);
+      gunCylinder(.041,.152,0,.014,-.356,gunGrip);
+      for(let j=0;j<6;j++)gunCylinder(.043,.008,0,.014,-.305-j*.021,gunMetal);
+      gunCylinder(.029,.04,0,.026,-.447,gunMetal);
+      picatinnyRail(.071,-.134,21);
+      rearSight(.094,.052);gunBox(.016,.039,.023,0,.105,-.351,gunMetal);
+      gunCylinder(.029,.114,0,.004,.137,gunMetal).rotation.x=0;
+      gunBox(.062,.04,.22,0,.032,.248,gunGrip);
+      gunBox(.034,.025,.215,0,-.045,.251,gunMetal).rotation.x=.26;
+      gunBox(.071,.17,.029,0,-.025,.356,gunGrip);
+      for(const s of [-1,1]){
+        gunBox(.006,.02,.128,s*.047,.019,-.109,gunMetal);
+        for(const z of [.088,-.036,-.205])pin(s*.048,.011,z,.007,gunAccent);
+        for(let j=0;j<4;j++)gunBox(.006,.045,.008,s*.043,-.078,-.122-j*.019,gunMetal).rotation.x=-.26;
+      }
     }else{
       // The frame, barrel and guide rod stay put while the complete slide cycles.
-      gunBox(.079,.041,.31,0,-.022,-.147,gunGrip);
+      gunProfile([[.008,.003],[-.302,.002],[-.288,-.029],[-.123,-.034],
+        [-.093,-.055],[-.024,-.056],[.014,-.027]],.074,gunGrip);
       gunCylinder(.019,.191,0,.027,-.222);
       gunCylinder(.011,.122,0,-.003,-.267,gunMetal);
-      muzzle(.027,-.356,.021,.04);
+      muzzle(.027,-.35,.021,.034);
       pistolGrip(-.118,-.008,-.28,.177);
+      // Flush under-barrel light, tucked below the dust cover.
+      gunCylinder(.023,.126,0,-.055,-.243,gunGrip);
+      gunCylinder(.025,.027,0,-.055,-.298,gunMetal);
+      gunCylinder(.019,.004,0,-.055,-.313,lensMat);
       gunBox(.012,.036,.012,0,-.056,-.073,gunMetal).rotation.x=.25;
       for(const side of [-1,1]){
         pin(side*.04,-.021,-.11,.008);
         gunBox(.008,.012,.056,side*.041,-.018,-.042,gunMetal);
       }
       pistolSlide=assembly('H12 slide',()=>{
-        gunBox(.084,.068,.17,0,.034,-.081,gunMetal);
-        gunBox(.084,.068,.094,0,.034,-.27,gunMetal);
+        gunProfile([[.005,.007],[.005,.058],[-.011,.065],[-.164,.065],[-.164,.004]],.082,gunMetal,.003);
+        gunProfile([[-.221,.004],[-.221,.065],[-.304,.065],[-.318,.05],[-.318,.006]],.082,gunMetal,.003);
         gunBox(.014,.064,.067,-.035,.034,-.194,gunMetal);
         gunBox(.08,.013,.067,0,.004,-.194,gunMetal);
         rearSight(.073,-.018);
@@ -1211,14 +1352,15 @@ const captureMapShared=new Set(scene.children);
   }
   for(let n=0;n<6;n++)gunBox(.047,.004,.046,-.009,.028+n*.011,-.169-n*.0048,gunGrip).rotation.set(-.41,0,-.31);
   const bladeShape=new T.Shape();bladeShape.moveTo(.01,.1);bladeShape.bezierCurveTo(.14,.13,.27,.04,.29,-.1);bladeShape.bezierCurveTo(.17,.005,.115,.014,.018,.035);bladeShape.lineTo(-.013,.072);bladeShape.closePath();
-  const blade=new T.Mesh(new T.ExtrudeGeometry(bladeShape,{depth:.014,bevelEnabled:true,bevelThickness:.003,bevelSize:.003,bevelSegments:1,curveSegments:8}),new T.MeshStandardMaterial({color:0xc1d6dc,metalness:1,roughness:.18,envMapIntensity:1.5}));blade.position.set(0,.09,-.23);blade.rotation.x=-.28;buildingGun.add(blade);
+  const blade=new T.Mesh(new T.ExtrudeGeometry(bladeShape,{depth:.014,bevelEnabled:true,bevelThickness:.003,bevelSize:.003,bevelSegments:1,curveSegments:8}),weaponFinish('steel',0xc1d6dc,1,.18));blade.position.set(0,.09,-.23);blade.rotation.x=-.28;buildingGun.add(blade);
   // A separate satin grind follows the concave cutting edge on both faces.
   const bevel=new T.Shape();
   bevel.moveTo(.29,-.1);bevel.bezierCurveTo(.17,.005,.115,.014,.018,.035);
   bevel.lineTo(.038,.055);bevel.bezierCurveTo(.146,.034,.218,-.003,.29,-.1);
   const grind=new T.ExtrudeGeometry(bevel,{depth:.022,bevelEnabled:false,curveSegments:16});
   grind.translate(0,0,-.004);
-  const edgeMat=new T.MeshStandardMaterial({color:0xe6edf2,metalness:.93,roughness:.16});
+  const edgeMat=weaponFinish('steel',0xe6edf2,.95,.1);
+  edgeMat.roughness=.42;
   const edge=gunMesh(grind,edgeMat,0,.09,-.23);edge.rotation.copy(blade.rotation);
   for(let n=0;n<5;n++){
     const ramp=gunBox(.007,.009,.023,.04+n*.012,.192,-.251,gunGrip);
@@ -1228,77 +1370,44 @@ const captureMapShared=new Set(scene.children);
   const knifePivot=new T.Group();knifePivot.position.copy(knifeRing.position);buildingGun.add(knifePivot);
   for(const mesh of buildingGun.children.filter(mesh=>mesh.isMesh&&mesh.material!==gloveMat)){buildingGun.remove(mesh);mesh.position.sub(knifePivot.position);knifePivot.add(mesh);}
   batchMeshes(knifePivot.children.filter(mesh=>mesh.isMesh),knifePivot);batchMeshes(buildingGun.children.filter(mesh=>mesh.isMesh),buildingGun);
-  // Tileable height gradients: directional machining marks vs. molded stipple.
-  function weaponNormal(brushed){
-    const size=256,mask=size-1,random=seeded(brushed?3721:8521);
-    const heights=new Float32Array(size*size),pixels=new Uint8Array(size*size*4);
-    for(let y=0;y<size;y++){
-      const streak=brushed?random()*.72:0;
-      for(let x=0;x<size;x++)heights[y*size+x]=streak+random()*(brushed ? .24 : 1);
-    }
-    for(let y=0;y<size;y++)for(let x=0;x<size;x++){
-      const dx=heights[y*size+((x-1)&mask)]-heights[y*size+((x+1)&mask)];
-      const dy=heights[((y-1)&mask)*size+x]-heights[((y+1)&mask)*size+x];
-      const i=(y*size+x)*4,k=127/Math.sqrt(1+dx*dx+dy*dy);
-      pixels[i]=128+dx*k;pixels[i+1]=128+dy*k;pixels[i+2]=128+k;pixels[i+3]=255;
-    }
-    const tex=new T.DataTexture(pixels,size,size);
-    tex.wrapS=tex.wrapT=T.RepeatWrapping;
-    tex.repeat.setScalar(brushed?5:7);
-    tex.generateMipmaps=true;tex.minFilter=T.LinearMipmapLinearFilter;tex.magFilter=T.LinearFilter;
-    tex.needsUpdate=true;pbrTextures.push(tex);
-    return tex;
-  }
-  const machinedNormal=weaponNormal(true),polymerNormal=weaponNormal(false);
-  const weaponAccentColors=[0xE77C62,0xF2C14E,0x3FD1C7,0xB29ACF,0x8DAFD0,0xFF4655];
-function polishSteel(mat){
-  mat.userData.wornSteel=true;
-  mat.envMapIntensity=1.18;
-  mat.customProgramCacheKey=()=> 'melio-steel-wear-1';
-  mat.onBeforeCompile=shader=>{
-    shader.vertexShader='varying vec3 vSteelPoint;varying float vSteelEdge;\n'+shader.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
-      vSteelPoint=position;
-      vec3 an=abs(normal);
-      // The barrel runs along Z. Only sloped bevels, not its round sides, expose bare steel.
-      vSteelEdge=smoothstep(.04,.22,an.z*(an.x+an.y));`);
-    shader.fragmentShader='varying vec3 vSteelPoint;varying float vSteelEdge;\n'+shader.fragmentShader
-      .replace('#include <roughnessmap_fragment>',`#include <roughnessmap_fragment>
-        float scuff=dot(vSteelPoint,vec3(127.,239.,163.));
-        float steelWear=vSteelEdge*(.64+.24*sin(scuff)+.12*sin(3.7*scuff));
-        roughnessFactor=mix(roughnessFactor,.115,steelWear);
-        diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.39,.425,.45),steelWear*.58);`);
-  };
-}
-for(let index=0;index<weaponModels.length;index++){
-  const localMaterials=new Map();
-  weaponModels[index].traverse(mesh=>{
-    if(!mesh.isMesh)return;
-    const base=mesh.material;
-    if(!localMaterials.has(base)){
-      const mat=base.clone();
-      mat.normalScale?.set(.15,.15);mat.bumpScale=.001;mat.envMapIntensity=base.roughness<.1 ? base.envMapIntensity : .85;
-      if([0,2,4,5].includes(index)&&base!==gunWood&&base!==boreMat&&base.roughness>=.1){
-        const polymer=base===gunGrip||base===sleeveMat;
-        mat.normalMap=polymer?polymerNormal:machinedNormal;
-        mat.normalScale.setScalar(polymer ? .32 : .16);
-        mat.bumpMap=null;
+  // Project consistently in weapon space after batching. On the flanks the
+  // grain follows the barrel, including across adjacent bevels and panels.
+  function projectWeaponUV(mesh){
+    const {position:p,normal:n,uv}=mesh.geometry.attributes;
+    const kind=mesh.material.userData.finish;
+    const scale=kind==='walnut'?2.4:kind==='carbon'?6:4;
+    for(let i=0;i<p.count;i+=3){
+      const x=Math.abs(n.getX(i)),y=Math.abs(n.getY(i)),z=Math.abs(n.getZ(i));
+      for(let j=i;j<i+3;j++){
+        const u=z>Math.max(x,y)?p.getX(j):-p.getZ(j);
+        const v=y>Math.max(x,z)?p.getX(j):p.getY(j);
+        uv.setXY(j,u*scale,v*scale);
       }
-      if(base===gunAccent){
-        mat.color.setHex(weaponAccentColors[index]);mat.emissive.setHex(weaponAccentColors[index]);
-        mat.emissiveIntensity=.12;mat.metalness=.45;mat.roughness=.35;mat.roughnessMap=null;
-      }else if(base===gunMetal){
-        mat.color.setHex(0x293541);mat.metalness=.88;mat.roughness=.245;mat.roughnessMap=metalDetail;
-        polishSteel(mat);
-      }else if(base===gunGrip){mat.color.setHex(0x15212B);mat.roughness=.7;}
-      else if(base===sleeveMat){mat.color.setHex(0x38646A);mat.roughness=.65;}
-      else if(base===gunWood){mat.roughness=.7;mat.normalScale.set(.15,.15);}
-      else if(index===5&&base!==edgeMat){mat.color.setHex(0xD2DFE2);mat.metalness=.78;mat.roughness=.28;}
-      if(base===boreMat)mat.userData.fixedFinish=true;
-      localMaterials.set(base,mat);
     }
-    mesh.material=localMaterials.get(base);
+  }
+  function polishSteel(mat){
+    mat.userData.wornSteel=true;
+    mat.customProgramCacheKey=()=> 'melio-steel-wear-2';
+    mat.onBeforeCompile=shader=>{
+      shader.vertexShader='varying vec3 vSteelPoint;varying float vSteelEdge;\n'+shader.vertexShader.replace('#include <begin_vertex>',`#include <begin_vertex>
+        vSteelPoint=position;
+        vec3 an=abs(normal);
+        vSteelEdge=smoothstep(.04,.31,an.z*(an.x+an.y));`);
+      shader.fragmentShader='varying vec3 vSteelPoint;varying float vSteelEdge;\n'+shader.fragmentShader
+        .replace('#include <roughnessmap_fragment>',`#include <roughnessmap_fragment>
+          float scuff=dot(vSteelPoint,vec3(127.,239.,163.));
+          float steelWear=vSteelEdge*(.55+.28*sin(scuff)+.17*sin(3.7*scuff));
+          roughnessFactor=mix(roughnessFactor,.18,steelWear);
+          diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.39,.425,.45),steelWear*.56);`);
+    };
+  }
+  polishSteel(gunMetal);
+  for(const model of weaponModels)model.traverse(mesh=>{if(mesh.isMesh)projectWeaponUV(mesh);});
+  // Freeze the neutral assemblies before any player camo, slide or bolt motion.
+  const carriedModels=weaponModels.map((model,index)=>{
+    if(weapons[index].melee)return null;
+    const rest=model.clone(true);rest.visible=true;return rest;
   });
-}
 const bottle=new T.Group();bottle.visible=false;viewScene.add(bottle);
 const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughness:.28}),bottleCap=new T.MeshStandardMaterial({color:0xECE8E1,metalness:.45,roughness:.38});
   const bottleBody=new T.Mesh(new T.CylinderGeometry(.058,.056,.19,24),bottleMat);bottle.add(bottleBody);const bottleNeck=new T.Mesh(new T.CylinderGeometry(.026,.045,.06,24),bottleMat);bottleNeck.position.y=.122;bottle.add(bottleNeck);const cap=new T.Mesh(new T.CylinderGeometry(.03,.03,.028,24),bottleCap);cap.position.y=.164;bottle.add(cap);batchMeshes(bottle.children.filter(mesh=>mesh.isMesh),bottle);
@@ -1310,10 +1419,9 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     const halo=ctx.createRadialGradient(64,64,5,64,64,58);
     halo.addColorStop(0,'rgba(255,242,184,.8)');halo.addColorStop(.4,'rgba(255,178,59,.18)');halo.addColorStop(1,'rgba(255,145,35,0)');
     ctx.fillStyle=halo;ctx.fillRect(0,0,128,128);
-    ctx.fillStyle='#F2C14E';ctx.beginPath();
-    for(let i=0;i<16;i++){const a=i*Math.PI/8,r=i%2?10:(i%4?41:60);const x=64+Math.cos(a)*r,y=64+Math.sin(a)*r;if(i)ctx.lineTo(x,y);else ctx.moveTo(x,y);}
-    ctx.closePath();ctx.fill();ctx.fillStyle='#FFF9E4';ctx.beginPath();
-    ctx.moveTo(64,27);ctx.lineTo(70,57);ctx.lineTo(94,64);ctx.lineTo(70,70);ctx.lineTo(64,101);ctx.lineTo(58,70);ctx.lineTo(34,64);ctx.lineTo(58,57);ctx.closePath();ctx.fill();
+    const white=ctx.createRadialGradient(64,64,0,64,64,23);
+    white.addColorStop(0,'#fff');white.addColorStop(.36,'#fff4d8');white.addColorStop(1,'rgba(255,180,69,0)');
+    ctx.fillStyle=white;ctx.fillRect(0,0,128,128);
   }else{
     for(let i=0;i<5;i++){
       const x=42+i*9,y=58+Math.sin(i*2)*9,r=23+i*2;
@@ -1323,11 +1431,68 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
   }
   const map=new T.CanvasTexture(c);map.colorSpace=T.SRGBColorSpace;return map;
 }
-  const flashTexture=effectTexture('flash'),smokeTexture=effectTexture('smoke');
-  const flashMaterial=new T.SpriteMaterial({map:flashTexture,color:0xffffff,transparent:true,blending:T.AdditiveBlending,depthWrite:false,toneMapped:false});
-  const flashConeGeometry=new T.ConeGeometry(.037,.18,7),flashCoreMaterial=new T.MeshBasicMaterial({color:0xffbb34,transparent:true,opacity:.78,blending:T.AdditiveBlending,depthWrite:false,toneMapped:false});
-  function makeMuzzleFlash(){const group=new T.Group(),sprite=new T.Sprite(flashMaterial);sprite.scale.set(.24,.24,1);sprite.position.z=-.035;group.add(sprite);const core=new T.Mesh(flashConeGeometry,flashCoreMaterial);core.rotation.x=-Math.PI/2;core.position.z=-.07;group.add(core);return group;}
-  const muzzleFlash=makeMuzzleFlash();gunMuzzle.add(muzzleFlash);muzzleFlash.visible=false;
+  // Visual profiles only, in the same order as the five firearms.
+  const muzzleProfiles=[
+    {height:.029,length:.26,width:.119,halo:.21,tint:0xffae51,light:1.55,trace:.38},
+    {height:.052,length:.33,width:.205,halo:.33,tint:0xff9036,light:2.25,trace:.125},
+    {height:.059,length:.47,width:.145,halo:.32,tint:0xffcd86,light:2.65,trace:.5},
+    {height:.026,length:.17,width:.085,halo:.15,tint:0xffa245,light:1.05,trace:.29},
+    {height:.027,length:.135,width:.102,halo:.145,tint:0xffb762,light:.9,trace:.31}
+  ];
+  function flameTexture(){
+    const canvas=document.createElement('canvas');canvas.width=256;canvas.height=128;
+    const ctx=canvas.getContext('2d'),rng=seeded(916);
+    ctx.globalCompositeOperation='lighter';
+    for(let i=0;i<34;i++){
+      const reach=i===0?255:24+206*rng()**2;
+      const tip=64+(rng()-.5)*(250-reach)*.54,w=5+rng()*28;
+      const plume=ctx.createLinearGradient(0,0,reach,0);
+      plume.addColorStop(0,'rgba(255,255,255,.35)');
+      plume.addColorStop(.28,'rgba(255,236,163,.16)');
+      plume.addColorStop(1,'rgba(255,99,15,0)');
+      ctx.fillStyle=plume;ctx.beginPath();ctx.moveTo(0,60);
+      ctx.quadraticCurveTo(reach*.38,tip-w,reach,tip);
+      ctx.quadraticCurveTo(reach*.34,tip+w,0,68);ctx.fill();
+    }
+    const texture=new T.CanvasTexture(canvas);texture.colorSpace=T.SRGBColorSpace;return texture;
+  }
+  const flashTexture=effectTexture('flash'),smokeTexture=effectTexture('smoke'),jetTexture=flameTexture();
+  const flashPlane=new T.PlaneGeometry(1,1).translate(.5,0,0);
+  const flashFinishes=muzzleProfiles.map(profile=>{
+    const blend={transparent:true,blending:T.AdditiveBlending,depthWrite:false,toneMapped:false};
+    return {
+      halo:new T.SpriteMaterial({...blend,map:flashTexture,color:profile.tint,opacity:.66}),
+      jet:new T.MeshBasicMaterial({...blend,map:jetTexture,color:profile.tint,side:T.DoubleSide})
+    };
+  });
+  function makeMuzzleFlash(){
+    const group=new T.Group();
+    group.add(new T.Sprite(flashFinishes[0].halo));
+    for(let i=0;i<2;i++){
+      const jet=new T.Mesh(flashPlane,flashFinishes[0].jet);
+      jet.rotation.set(0,Math.PI/2,i*Math.PI/2,'ZYX');group.add(jet);
+    }
+    group.visible=false;
+    return group;
+  }
+  function fitFlash(group,index){
+    const profile=muzzleProfiles[index];
+    group.visible=false;
+    if(!profile)return;
+    const [halo,first,second]=group.children,finish=flashFinishes[index];
+    halo.material=finish.halo;halo.scale.setScalar(profile.halo);halo.position.z=-.036;
+    first.material=second.material=finish.jet;
+    first.scale.set(profile.length,profile.width,1);
+    second.scale.set(profile.length*.83,profile.width*.87,1);
+  }
+  function flare(group,remaining,angle){
+    group.visible=remaining>0;
+    if(!group.visible)return;
+    const size=Math.sqrt(Math.min(1,remaining*1.35));
+    group.scale.set(size,size,.22+.78*size);
+    group.rotation.z=angle;
+  }
+  const muzzleFlash=makeMuzzleFlash();gunMuzzle.add(muzzleFlash);
   const muzzleLight=new T.PointLight(0xffb64b,0,2,2);gunMuzzle.add(muzzleLight);
   const smokePool=[];
   for(let i=0;i<32;i++){const view=i<10,sprite=new T.Sprite(new T.SpriteMaterial({map:smokeTexture,color:0x9c9c92,transparent:true,depthWrite:false,opacity:0}));sprite.visible=false;(view?viewScene:scene).add(sprite);smokePool.push({view,sprite,life:0,total:1,vx:0,vy:0,vz:0});}
@@ -1462,7 +1627,15 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
 }
   function updateSmoke(dt){for(const p of smokePool)if(p.life>0){p.life=Math.max(0,p.life-dt);p.sprite.visible=p.life>0;const progress=1-p.life/p.total;p.sprite.position.x+=p.vx*dt;p.sprite.position.y+=p.vy*dt;p.sprite.position.z+=p.vz*dt;p.sprite.scale.setScalar(.07+progress*.24);p.sprite.material.opacity=(1-progress)*.35;}}
   // Pools fixes : aucune création de géométrie pendant les tirs.
-  for(let i=0;i<36;i++){const geometry=new T.BufferGeometry();geometry.setAttribute('position',new T.BufferAttribute(new Float32Array(6),3));const material=new T.LineBasicMaterial({color:0xffffff,transparent:true,depthWrite:false,blending:T.AdditiveBlending});const mesh=new T.Line(geometry,material);mesh.frustumCulled=false;mesh.visible=false;scene.add(mesh);traces.push({mesh,life:0,total:1});}
+  for(const team of Object.values(teams))team.traceTint=new T.Color(team.color);
+  for(let i=0;i<36;i++){
+    const geometry=new T.BufferGeometry();
+    geometry.setAttribute('position',new T.BufferAttribute(new Float32Array(12),3).setUsage(T.DynamicDrawUsage));
+    geometry.setAttribute('color',new T.Float32BufferAttribute([0,0,0,.26,.26,.26,.69,.69,.69,1,1,1],3));
+    const material=new T.LineBasicMaterial({vertexColors:true,transparent:true,depthWrite:false,blending:T.AdditiveBlending});
+    const mesh=new T.Line(geometry,material);mesh.frustumCulled=false;mesh.visible=false;scene.add(mesh);
+    traces.push({mesh,life:0,total:1,origin:new T.Vector3(),delta:new T.Vector3()});
+  }
   const sparkGeometry=new T.IcosahedronGeometry(1,0),sparkMaterial=new T.MeshBasicMaterial({color:0xffffff,transparent:true,depthWrite:false,blending:T.AdditiveBlending});
   const sparkMesh=new T.InstancedMesh(sparkGeometry,sparkMaterial,100),sparkDummy=new T.Object3D(),sparkColor=new T.Color();let sparksDirty=true;
   const sparkVelocity=new T.Vector3(),sparkAxis=new T.Vector3(0,1,0),visualRandom=seeded(4891);
@@ -1470,15 +1643,25 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
   sparkDummy.scale.setScalar(0);sparkDummy.updateMatrix();
   for(let i=0;i<100;i++){sparkMesh.setMatrixAt(i,sparkDummy.matrix);sparkMesh.setColorAt(i,sparkColor);particles.push({x:0,y:0,z:0,scale:0,kind:0,color:new T.Color(),life:0,total:1,vx:0,vy:0,vz:0});}
   sparkMesh.instanceColor.setUsage(T.DynamicDrawUsage);
-  function tracer(a,b,color,life=.1){
-  let t=traces[0];
-  for(let i=0;i<traces.length;i++)if(traces[i].life<=0){t=traces[i];break;}
-  const array=t.mesh.geometry.attributes.position.array;
-  array[0]=a.x;array[1]=a.y;array[2]=a.z;array[3]=b.x;array[4]=b.y;array[5]=b.z;
-  t.mesh.geometry.attributes.position.needsUpdate=true;
-  t.mesh.material.color.setHex(color===0xfff8ee?teams[player.team].color:color);
-  t.mesh.material.opacity=.9;t.life=t.total=life;t.mesh.visible=true;
-}
+  // A short, tapered wake travels along the already-resolved hit segment.
+  function advanceTracer(t){
+    const age=1-t.life/t.total,head=Math.min(1,.23+1.24*age),tail=Math.max(0,head-t.span*(1-age));
+    const pos=t.mesh.geometry.attributes.position;
+    for(let i=0;i<4;i++){
+      const d=tail+(head-tail)*i/3;
+      pos.setXYZ(i,t.origin.x+t.delta.x*d,t.origin.y+t.delta.y*d,t.origin.z+t.delta.z*d);
+    }
+    pos.needsUpdate=true;t.mesh.material.opacity=t.opacity*(1-age);
+  }
+  function tracer(a,b,index,team,life){
+    let t=traces[0];
+    for(const slot of traces)if(slot.life<=0){t=slot;break;}
+    t.origin.copy(a);t.delta.subVectors(b,a);
+    t.span=Math.min(.92,5/Math.max(.01,t.delta.length()));
+    t.mesh.material.color.setHex(0xffdfad).lerp(teams[team].traceTint,.18);
+    t.opacity=muzzleProfiles[index].trace;
+    t.life=t.total=life;t.mesh.visible=true;advanceTracer(t);
+  }
   function burst(point,color,count=6,normal=null){
   const hit=color===0xd92c27||color===0xcb2826||color===0xff373d||color===0xFF4655;
   const shield=color===0x70c9ff||color===0x72c5ff;
@@ -1497,7 +1680,7 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
   }
   sparksDirty=true;
 }
-  function updateEffects(dt){updateAbilities(dt);updateSmoke(dt);advanceFX(dt);for(const t of traces)if(t.life>0){t.life-=dt;t.mesh.visible=t.life>0;t.mesh.material.opacity=Math.max(0,t.life/t.total);}for(const p of particles)if(p.life>0){p.life=Math.max(0,p.life-dt);p.vy-=5*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;sparksDirty=true;}}
+  function updateEffects(dt){updateAbilities(dt);updateSmoke(dt);advanceFX(dt);for(const t of traces)if(t.life>0){t.life-=dt;t.mesh.visible=t.life>0;if(t.mesh.visible)advanceTracer(t);}for(const p of particles)if(p.life>0){p.life=Math.max(0,p.life-dt);p.vy-=5*dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.z+=p.vz*dt;sparksDirty=true;}}
   function syncSparks(){
   drawFX();
   if(!sparksDirty)return;
@@ -1570,15 +1753,15 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     return material;
   }
   function shellFinish(color,roughness,metalness){
-    return new T.MeshStandardMaterial({color,roughness,metalness,normalMap:polymerNormal,
+    return new T.MeshStandardMaterial({color,roughness,metalness,normalMap:gunSurfaces.polymer.normalMap,
       normalScale:new T.Vector2(.16,.16),roughnessMap:surfaceMap('steel','rough',4)});
   }
   // Bake each seamless textile once. Albedo, roughness and height share the
   // same thread paths so highlights track the weave even in grazing light.
   function gearMaps(kind,seed){
-    const size=1024,mask=size-1,rng=seeded(seed),field=periodicField(rng);
+    const size=1024,rng=seeded(seed),field=periodicField(rng);
     const heights=new Float32Array(size*size),ripstop=kind==='ripstop',leather=kind==='leather';
-    const diffuse=new ImageData(size,size),rough=new ImageData(size,size),normal=new ImageData(size,size);
+    const diffuse=new ImageData(size,size),rough=new ImageData(size,size);
     const tau=Math.PI*2;
     for(let y=0;y<size;y++)for(let x=0;x<size;x++){
       const u=x/size,v=y/size,i=y*size+x,k=i*4;
@@ -1612,6 +1795,10 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
       rough.data[k]=rough.data[k+1]=rough.data[k+2]=matte+9*grain;
       rough.data[k+3]=diffuse.data[k+3]=255;
     }
+    return bakeSurfaceMaps(size,heights,diffuse,rough);
+  }
+  function bakeSurfaceMaps(size,heights,diffuse,rough){
+    const mask=size-1,normal=new ImageData(size,size);
     for(let y=0;y<size;y++)for(let x=0;x<size;x++){
       const k=(y*size+x)*4;
       const dx=heights[y*size+((x-1)&mask)]-heights[y*size+((x+1)&mask)];
@@ -2164,6 +2351,31 @@ function instanceOperatorObject(object,actor){
     entry.refs.push({node:mesh,actor});entry.mesh.count=entry.refs.length;mesh.visible=false;
   });
 }
+  // Bots previously had one universal rifle and no weapon inventory. The visual
+  // slot is deliberately independent of AI ammo, damage, shot timing and aim.
+  function syncBotWeapon(bot){
+    const index=carriedModels[bot.equipped]?bot.equipped:0;
+    if(bot.rifle?.userData.weaponIndex===index)return;
+    if(bot.rifle){
+      bot.rifle.remove(bot.flash);
+      bot.rifle.traverse(mesh=>{
+        if(!mesh.isMesh)return;
+        const batch=operatorBatches.get(mesh.geometry.uuid+':'+mesh.material.uuid);
+        batch.refs=batch.refs.filter(ref=>ref.node!==mesh);
+        batch.mesh.count=batch.refs.length;
+      });
+      bot.mount.remove(bot.rifle);
+    }
+    const rifle=carriedModels[index].clone(true),profile=muzzleProfiles[index];
+    rifle.userData.weaponIndex=index;rifle.name=weapons[index].id;
+    rifle.scale.setScalar([.78,.74,.72,.81,.94][index]);
+    rifle.position.z=[.32,.34,.344,.33,.298][index];
+    rifle.rotation.y=Math.PI;bot.mount.add(rifle);bot.rifle=rifle;
+    instanceOperatorObject(rifle,bot);
+    // Attach transient objects only after collecting the solid meshes.
+    bot.flash.position.set(0,profile.height,weapons[index].muzzle);
+    fitFlash(bot.flash,index);rifle.add(bot.flash);
+  }
   function createBot(index,team,teamIndex){
     const group=new T.Group(),mat=new T.MeshStandardMaterial({color:teams[team].color,emissive:teams[team].color,emissiveIntensity:.04});
     const angle=index*2.399963,bot={index,team,group,mat,x:0,z:0,y:0,hp:100,shield:100,invulnerable:0,kills:0,deaths:0,state:'CAPTURE',target:null,sense:index*.035,path:[],repath:0,fire:0,stuck:0,hitFlash:0,respawnAt:0,flashTime:0,walkSpeed:0,captureGoal:{x:Math.cos(angle)*2.7,z:Math.sin(angle)*2.7}};
@@ -2171,12 +2383,10 @@ function instanceOperatorObject(object,actor){
     const agent=agentIds[teamIndex%agentIds.length];
     Object.assign(bot,makeOperator(team,agent));group.add(bot.model);
     const body=new T.Mesh(bodyGeo,darkMat);body.position.y=.78;body.visible=false;body.userData.bot=bot;group.add(body);const head=new T.Mesh(headGeo,darkMat);head.position.y=1.77;head.visible=false;head.userData.bot=bot;head.userData.headshot=true;group.add(head);bot.targets=[body,head];
-    const rifle=new T.Group();
-    for(const part of weaponModels[0].children)if(part!==akDetail&&part!==akBolt)rifle.add(part.clone());
-    rifle.visible=true;rifle.scale.setScalar(.78);rifle.position.z=.32;rifle.rotation.y=Math.PI;bot.mount.add(rifle);bot.rifle=rifle;
     instanceOperatorObject(bot.model,bot);
-    // Keep the transient flash out of the instanced rifle geometry.
-    const flash=makeMuzzleFlash();flash.position.set(0,.029,weapons[0].muzzle);flash.visible=false;rifle.add(flash);bot.flash=flash;
+    bot.equipped=index%muzzleProfiles.length;
+    bot.flash=makeMuzzleFlash();
+    syncBotWeapon(bot);
     const health=new T.Group(),back=new T.Mesh(healthGeo,new T.MeshBasicMaterial({color:0x242721})),fill=new T.Mesh(healthGeo,new T.MeshBasicMaterial({color:teams[team].color}));fill.position.z=.004;health.add(back,fill);health.position.y=2.12;group.add(health);bot.health=health;bot.fill=fill;
     const label=document.createElement('canvas');label.width=256;label.height=48;const ctx=label.getContext('2d');ctx.font='bold 23px monospace';ctx.fillStyle=teams[team].css;ctx.textAlign='center';ctx.fillText(teams[team].name+' / '+String(index+1).padStart(2,'0'),128,31);const tex=new T.CanvasTexture(label);tex.colorSpace=T.SRGBColorSpace;const sprite=new T.Sprite(new T.SpriteMaterial({map:tex,depthWrite:false}));sprite.position.y=2.32;sprite.scale.set(1.4,.263,1);group.add(sprite);bot.label=sprite;
     scene.add(group);bots.push(bot);attachReveal(bot);resetOperatorPose(bot);return bot;
@@ -2197,7 +2407,10 @@ function instanceOperatorObject(object,actor){
   function syncBotVisuals(){
   playerShadow.visible=!player.dead;playerShadow.position.set(player.x,player.y,player.z);
   playerShadow.rotation.y=player.yaw+Math.PI;playerShadow.scale.y=1-player.crouch*.28;
-  for(const bot of bots)bot.group.updateMatrixWorld(true);
+  for(const bot of bots){
+    syncBotWeapon(bot);
+    bot.group.updateMatrixWorld(true);
+  }
   const outlineEnabled=qualityMode!=='LÉGER'&&useAO&&pixelBudget>=600000;
   for(const entry of operatorBatches.values()){
     for(let i=0;i<entry.refs.length;i++){
@@ -2470,7 +2683,7 @@ function instanceOperatorObject(object,actor){
     for(let i=0;i<weapon.pellets;i++){
       const radius=Math.sqrt(Math.random())*spread,angle=Math.random()*Math.PI*2;let sx=Math.cos(angle)*radius,sy=Math.sin(angle)*radius;
       if(weapon.pellets>1){const r=weapon.spread*Math.sqrt(i/(weapon.pellets-1)),a=rotation+i*2.399963;sx+=Math.cos(a)*r;sy+=Math.sin(a)*r;}
-      spreadDirection.copy(shotDirection).addScaledVector(shotRight,sx).addScaledVector(shotUp,sy).normalize();const result=traceBullet(camera.position,spreadDirection,weapon);shotEnd.copy(result.point);tracer(shotMuzzle,shotEnd,0xfff8ee,.065);
+      spreadDirection.copy(shotDirection).addScaledVector(shotRight,sx).addScaledVector(shotUp,sy).normalize();const result=traceBullet(camera.position,spreadDirection,weapon);shotEnd.copy(result.point);tracer(shotMuzzle,shotEnd,equipped,player.team,.065);
       const intersection=result.hit,bot=intersection?.object.userData.bot;if(!bot||bot.team===player.team||result.ratio<=0)continue;
       const headshot=!!intersection.object.userData.headshot,falloff=weapon.pellets>1?clamp(1-(intersection.distance-6)/36,.45,1):Math.pow(.985,Math.max(0,intersection.distance-15)/15),hadShield=bot.shield>0;
       burst(shotEnd,0xd92c27,weapon.pellets>1?3:6);if(hadShield)burst(shotEnd,0x70c9ff,2);if(applyDamage(bot,Math.max(1,Math.round((headshot?weapon.headDamage:weapon.damage)*falloff*result.ratio)),player,false,headshot)){if(!connected&&bot.state!=='DEAD'){hitTime=.13;ui.hit.classList.remove('kill');tone(headshot?1450:970,.045,.05,'sine',670);}if(result.passes)toast('PÉNÉTRATION · '+Math.round(result.ratio*100)+' % DES DÉGÂTS',1.25);connected=true;}
@@ -2612,9 +2825,9 @@ function instanceOperatorObject(object,actor){
       burst(botEnd,0xffbf57,2);scatterChips(botEnd,null,surface,3);
     }
     // The effect follows the animated barrel. The ray and damage above use botOrigin.
-    bot.flash.getWorldPosition(visualMuzzle);
+    syncBotWeapon(bot);bot.flash.getWorldPosition(visualMuzzle);
     discharge(visualMuzzle,botDirection,false);
-    bot.rounds--;bot.shotsFired++;tracer(visualMuzzle,botEnd,teams[bot.team].color,.085);bot.flashTime=.06;emitSmoke(visualMuzzle);shotSound(true);return true;
+    bot.rounds--;bot.shotsFired++;tracer(visualMuzzle,botEnd,bot.rifle.userData.weaponIndex,bot.team,.085);bot.flashTime=.06;emitSmoke(visualMuzzle);shotSound(true);return true;
   }
   function updateBots(dt){
     if(isSpike()){updateSpikeBots(dt);return;}
@@ -2622,7 +2835,7 @@ function instanceOperatorObject(object,actor){
     for(const bot of bots){
       if(!matchActive())break;if(bot.state==='DEAD'){if(elapsed>=bot.respawnAt)spawnBot(bot);continue;}
       bot.invulnerable=Math.max(0,bot.invulnerable-dt);bot.sense-=dt;bot.repath-=dt;bot.fire-=dt;bot.strafeTimer-=dt;bot.coverCooldown-=dt;bot.evadeCooldown-=dt;
-      bot.hitFlash=Math.max(0,bot.hitFlash-dt);bot.flashTime=Math.max(0,bot.flashTime-dt);bot.flash.visible=bot.flashTime>0;bot.mat.emissiveIntensity=bot.hitFlash>0?.75:.08;
+      bot.hitFlash=Math.max(0,bot.hitFlash-dt);bot.flashTime=Math.max(0,bot.flashTime-dt);flare(bot.flash,bot.flashTime/.06,bot.shotsFired*2.4);bot.mat.emissiveIntensity=bot.hitFlash>0?.75:.08;
       if(bot.reloadUntil>0&&elapsed>=bot.reloadUntil){bot.rounds=30;bot.reloadUntil=0;bot.fire=Math.max(.12,bot.fire);}
       if(bot.rounds<=0&&bot.reloadUntil===0){bot.reloadUntil=elapsed+cfg.reload;bot.burstLeft=0;}
       if(bot.sense<=0||bot.target&&!actorAlive(bot.target))perceiveBot(bot,cfg);
@@ -2683,7 +2896,8 @@ function instanceOperatorObject(object,actor){
   function setWeaponModel(){
     animateAction(Infinity);
     stride=walkWeight=turnX=turnY=viewSwayX=viewSwayY=0;
-    applyWeaponSkin(equipped);for(let i=0;i<weaponModels.length;i++)weaponModels[i].visible=i===equipped;gunMuzzle.position.set(0,[.029,.052,.059,.026,.027,0][equipped],currentWeapon().muzzle);ui.weapon.textContent=(equipped+1)+' · '+currentWeapon().name+' / '+currentWeapon().type;}
+    applyWeaponSkin(equipped);for(let i=0;i<weaponModels.length;i++)weaponModels[i].visible=i===equipped;fitFlash(muzzleFlash,equipped);
+    gunMuzzle.position.set(0,muzzleProfiles[equipped]?.height??0,currentWeapon().muzzle);ui.weapon.textContent=(equipped+1)+' · '+currentWeapon().name+' / '+currentWeapon().type;}
   function equipWeapon(index,notify=true){
     if(drinkTime>0||!Number.isInteger(index)||!weapons[index]||!inventory.has(weapons[index].id))return false;
     if(equipped===index)return true;
@@ -2923,7 +3137,9 @@ function instanceOperatorObject(object,actor){
     if(matchActive()){for(const bot of bots)if(bot.state!=='DEAD')animateOperator(bot,bot.walkSpeed,dt);animateOperator(playerOperator,Math.hypot(player.vx,player.vz),dt);}
     hitTime=Math.max(0,hitTime-dt);confirmTime=Math.max(0,confirmTime-dt);hurtFlash=Math.max(0,hurtFlash-dt*1.8);toastTime=Math.max(0,toastTime-dt);muzzleTime=Math.max(0,muzzleTime-dt);
     ui.hit.style.opacity=hitTime>0?1:0;ui.confirm.style.opacity=Math.min(1,confirmTime*3);ui.damage.style.opacity=hurtFlash;ui.toast.style.opacity=toastTime>0?1:0;
-    ui.cross.style.setProperty('--gap',(5+bloom+inaccuracy()*140)+'px');muzzleFlash.visible=muzzleTime>0;muzzleLight.intensity=muzzleTime>0?1.8:0;if(muzzleTime>0)muzzleFlash.rotation.z=Math.random()*6;
+    ui.cross.style.setProperty('--gap',(5+bloom+inaccuracy()*140)+'px');const flashRatio=muzzleTime/.045;
+    flare(muzzleFlash,flashRatio,muzzleTime>0?Math.random()*6:0);
+    muzzleLight.intensity=(muzzleProfiles[equipped]?.light??0)*flashRatio;
     for(let i=feedItems.length-1;i>=0;i--){feedItems[i].life-=dt;if(feedItems[i].life<=0){feedItems[i].row.remove();feedItems.splice(i,1);}}
     poseWeapon(dt);
     if(knifeTime>0){const swing=Math.sin((1-knifeTime/.32)*Math.PI);gun.position.x-=swing*.3;gun.position.y+=swing*.12;gun.rotation.z-=swing*1.15;gun.rotation.y+=swing*.3;}
@@ -3142,7 +3358,7 @@ function instanceOperatorObject(object,actor){
     const cfg=botConfig();
     for(const bot of bots){
       if(!actorAlive(bot))continue;bot.invulnerable=0;bot.sense-=dt;bot.repath-=dt;bot.fire-=dt;bot.strafeTimer-=dt;bot.coverCooldown-=dt;
-      bot.hitFlash=Math.max(0,bot.hitFlash-dt);bot.flashTime=Math.max(0,bot.flashTime-dt);bot.flash.visible=bot.flashTime>0;
+      bot.hitFlash=Math.max(0,bot.hitFlash-dt);bot.flashTime=Math.max(0,bot.flashTime-dt);flare(bot.flash,bot.flashTime/.06,bot.shotsFired*2.4);
       if(bot.reloadUntil>0&&elapsed>=bot.reloadUntil){bot.rounds=30;bot.reloadUntil=0;bot.fire=.12;}
       if(bot.rounds<=0&&bot.reloadUntil===0){bot.reloadUntil=elapsed+cfg.reload;bot.burstLeft=0;}
       if(bot.sense<=0||bot.target&&!actorAlive(bot.target))perceiveBot(bot,cfg);
@@ -3248,8 +3464,8 @@ function instanceOperatorObject(object,actor){
       if(!mesh.isMesh)return;const base=baseWeaponMaterials.get(mesh);if(!base)return;
       if(id==='CLASSIC'||base.roughness<.1||base.userData.fixedFinish){mesh.material=base;return;}
       const key=weapon.id+':'+id+':'+base.uuid;
-      if(!skinMaterials.has(key)){const mat=base.clone(),style=skinDB[id];mat.color.setHex(0xffffff);mat.map=skinTexture(id);mat.metalness=style.metalness;mat.roughness=style.roughness;mat.roughnessMap=null;mat.normalScale.set(.15,.15);mat.bumpScale=.001;mat.envMapIntensity=.85;if(id==='CYBER'){mat.emissive.setHex(0x3FD1C7);mat.emissiveIntensity=.09;}
-        if(base.userData.wornSteel){mat.roughness=id==='GOLD'?.19:.24;mat.roughnessMap=metalDetail;polishSteel(mat);}
+      if(!skinMaterials.has(key)){const mat=base.clone(),style=skinDB[id];mat.color.setHex(0xffffff);mat.map=skinTexture(id);mat.metalness=style.metalness;mat.roughness=style.roughness;mat.normalScale.set(.15,.15);mat.bumpScale=.001;mat.envMapIntensity=.85;if(id==='CYBER'){mat.emissive.setHex(0x3FD1C7);mat.emissiveIntensity=.09;}
+        if(base.userData.wornSteel){mat.roughness=id==='GOLD'?.48:.6;polishSteel(mat);}
         mat.needsUpdate=true;skinMaterials.set(key,mat);}
       mesh.material=skinMaterials.get(key);
     });
