@@ -109,24 +109,28 @@ async function boot(){
   function seeded(seed){return()=>{seed=(Math.imul(seed,1664525)+1013904223)|0;return(seed>>>0)/4294967296;};}
   // Every albedo, normal, roughness and occlusion map is generated locally.
   const pbrTextures=[],textureCache=new Map(),surfaceCache=new Map();
+  function periodicField(random){
+    const grid=Float32Array.from({length:65536},random);
+    function field(u,v,f=8,g=f){
+      const x=u*f,y=v*g,ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy,sx=fx*fx*(3-2*fx),sy=fy*fy*(3-2*fy);
+      const l=ix&(f-1),r=(ix+1)&(f-1),t=(iy&(g-1))*256,bottom=((iy+1)&(g-1))*256;
+      const a=grid[t+l],b=grid[t+r],c=grid[bottom+l],d=grid[bottom+r];
+      return(a+(b-a)*sx)*(1-sy)+(c+(d-c)*sx)*sy;
+    }
+    return field;
+  }
   function proceduralSurface(kind){
   if(surfaceCache.has(kind))return surfaceCache.get(kind);
   const masonry=kind==='sandstone'||kind==='plaster'||kind==='concrete';
   const size=masonry||kind==='wood'||kind==='oxide'?512:256;
   const random=seeded(7301+Array.from(kind).reduce((n,c)=>n+c.charCodeAt(0)*17,0));
   const palette={sand:[226,196,141],sandstone:[232,213,176],plaster:[232,213,176],wood:[138,90,52],gunwood:[138,90,52],steel:[205,211,213],cloth:[230,233,226]}[kind]||[232,213,176];
-  const grid=Float32Array.from({length:65536},random),heights=new Float32Array(size*size);
+  const field=periodicField(random),heights=new Float32Array(size*size);
   const brickTone=Float32Array.from({length:72},random);
   const diff=document.createElement('canvas'),normal=document.createElement('canvas'),rough=document.createElement('canvas'),ao=document.createElement('canvas');
   for(const c of [diff,normal,rough,ao])c.width=c.height=size;
   const dc=diff.getContext('2d'),nc=normal.getContext('2d'),rc=rough.getContext('2d'),ac=ao.getContext('2d');
   const dp=dc.createImageData(size,size),np=nc.createImageData(size,size),rp=rc.createImageData(size,size),ap=ac.createImageData(size,size);
-  function field(u,v,f=8,g=f){
-    const x=u*f,y=v*g,ix=Math.floor(x),iy=Math.floor(y),fx=x-ix,fy=y-iy,sx=fx*fx*(3-2*fx),sy=fy*fy*(3-2*fy);
-    const l=ix&(f-1),r=(ix+1)&(f-1),t=(iy&(g-1))*256,bottom=((iy+1)&(g-1))*256;
-    const a=grid[t+l],b=grid[t+r],c=grid[bottom+l],d=grid[bottom+r];
-    return(a+(b-a)*sx)*(1-sy)+(c+(d-c)*sx)*sy;
-  }
   for(let y=0;y<size;y++)for(let x=0;x<size;x++){
     const u=x/size,v=y/size,n=field(u,v),index=y*size+x,p=index*4;
     const coarse=field(u+.32,v,4),mid=field(u,v+.17,32),fine=field(u,v,128),grain=random()-.5;
@@ -1569,14 +1573,83 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     return new T.MeshStandardMaterial({color,roughness,metalness,normalMap:polymerNormal,
       normalScale:new T.Vector2(.16,.16),roughnessMap:surfaceMap('steel','rough',4)});
   }
-  const bootMat=shellFinish(0x192331,.82,.02),visorMat=shellFinish(0x102034,.17,.55);
+  // Bake each seamless textile once. Albedo, roughness and height share the
+  // same thread paths so highlights track the weave even in grazing light.
+  function gearMaps(kind,seed){
+    const size=1024,mask=size-1,rng=seeded(seed),field=periodicField(rng);
+    const heights=new Float32Array(size*size),ripstop=kind==='ripstop',leather=kind==='leather';
+    const diffuse=new ImageData(size,size),rough=new ImageData(size,size),normal=new ImageData(size,size);
+    const tau=Math.PI*2;
+    for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+      const u=x/size,v=y/size,i=y*size+x,k=i*4;
+      const grain=rng()-.5,mottle=field(u,v,8)-.5,fibre=field(u,v,128)-.5;
+      let h,tone,matte;
+      if(leather){
+        // Irregular pebbling and compressed creases in oiled boot leather.
+        const cells=field(u+.006*fibre,v+.009*mottle,64);
+        const ridge=Math.max(0,1-7*Math.abs(cells-.48));
+        const crease=Math.max(0,1-14*Math.abs(field(u,v+.04*mottle,8,32)-.46));
+        h=.27*fibre-.39*ridge-.38*crease+.1*grain;
+        tone=212+24*mottle+12*fibre-19*ridge-32*crease;
+        matte=222+12*ridge-15*cells+15*fibre;
+      }else{
+        const a=ripstop?x:x+y,b=ripstop?y:y-x;
+        const period=ripstop?6.4:16;
+        const warp=Math.cos(tau*a/period),weft=Math.cos(tau*b/period);
+        const over=.5+.5*Math.cos(Math.PI*a/period)*Math.cos(Math.PI*b/period);
+        const weave=warp*over+weft*(1-over);
+        const bar=ripstop?Math.max(0,1-Math.min(Math.abs((x+32)%64-32),Math.abs((y+32)%64-32))/4):0;
+        // Two parallel felled seams and short lockstitches along the sides.
+        const dist=Math.abs(x%512-256);
+        const seam=ripstop?Math.max(0,1-dist/12):0;
+        const thread=ripstop&&Math.abs(dist-7)<2&&y%16<11?1:0;
+        h=weave*(ripstop?.27:.49)+.44*bar-.84*seam+.72*thread+.11*grain+.13*fibre;
+        tone=215+39*mottle+18*fibre+weave*(ripstop?18:32)-26*bar-82*seam+52*thread;
+        matte=(ripstop?222:191)+18*mottle-14*weave-18*thread+13*bar;
+      }
+      heights[i]=h;
+      diffuse.data[k]=diffuse.data[k+1]=diffuse.data[k+2]=tone+13*grain;
+      rough.data[k]=rough.data[k+1]=rough.data[k+2]=matte+9*grain;
+      rough.data[k+3]=diffuse.data[k+3]=255;
+    }
+    for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+      const k=(y*size+x)*4;
+      const dx=heights[y*size+((x-1)&mask)]-heights[y*size+((x+1)&mask)];
+      const dy=heights[((y+1)&mask)*size+x]-heights[((y-1)&mask)*size+x];
+      const scale=127.5/Math.hypot(dx,dy,1);
+      normal.data[k]=127.5+dx*scale;normal.data[k+1]=127.5+dy*scale;
+      normal.data[k+2]=127.5+scale;normal.data[k+3]=255;
+    }
+    function texture(pixels,color=false){
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=size;
+      canvas.getContext('2d').putImageData(pixels,0,0);
+      const map=new T.CanvasTexture(canvas);
+      map.wrapS=map.wrapT=T.RepeatWrapping;
+      if(color)map.colorSpace=T.SRGBColorSpace;
+      pbrTextures.push(map);return map;
+    }
+    return {map:texture(diffuse,true),normalMap:texture(normal),roughnessMap:texture(rough)};
+  }
+  const ripstopMaps=gearMaps('ripstop',2731),kevlarMaps=gearMaps('kevlar',9182);
+  const leatherMaps=gearMaps('leather',5401);
+  function wovenFinish(maps,color,relief){
+    return new T.MeshStandardMaterial({...maps,color,normalScale:new T.Vector2(relief,relief),roughness:1});
+  }
+  const webbing=wovenFinish(kevlarMaps,0x353c44,.61);
+  const bootMat=wovenFinish(leatherMaps,0x393635,.48);
+  const helmetTrim=shellFinish(0x202830,.58,.12);
   const kits={
-    BLUE:{uniform:fieldFabric(0x309690),armor:shellFinish(0x374e68,.49,.28),lights:{VEIL:0x60baff,RUSH:0x24f5ff,ECHO:0x48ffb6}},
-    RED:{uniform:fieldFabric(0xc44856),armor:shellFinish(0x674354,.49,.28),lights:{VEIL:0xff427e,RUSH:0xff8829,ECHO:0xff3730}}
+    BLUE:{uniform:wovenFinish(ripstopMaps,0x508781,.72),armor:wovenFinish(kevlarMaps,0x425669,.52),
+      glass:0x23485a,lights:{VEIL:0x60baff,RUSH:0x24f5ff,ECHO:0x48ffb6}},
+    RED:{uniform:wovenFinish(ripstopMaps,0xa75551,.72),armor:wovenFinish(kevlarMaps,0x67494c,.52),
+      glass:0x543332,lights:{VEIL:0xff427e,RUSH:0xff8829,ECHO:0xff3730}}
   };
   for(const team of Object.keys(kits)){
-    const color=teams[team].color;
-    kits[team].accent=new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:.17,roughness:.58});
+    const kit=kits[team],color=new T.Color(teams[team].color).lerp(new T.Color(0x777979),.32);
+    kit.accent=new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:.07,roughness:.65});
+    kit.lens=new T.MeshPhysicalMaterial({color:kit.glass,roughness:.105,metalness:.08,
+      ior:1.52,clearcoat:1,clearcoatRoughness:.065,specularIntensity:1,envMapIntensity:1.45,
+      transparent:true,opacity:.46,depthWrite:false});
   }
   // Clipped corners and a tapered lower edge give the ballistic plates a fitted profile.
   function armorPlate(parent,material,x,y,z,w,h,d,taper=.8){
@@ -1587,6 +1660,10 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     const bevel=Math.min(.006,d*.2);
     const geo=new T.ExtrudeGeometry(shape,{depth:d-2*bevel,bevelSize:bevel,bevelThickness:bevel,bevelSegments:1});
     geo.translate(0,0,bevel-d/2);
+    if(material.normalMap===kevlarMaps.normalMap){
+      const {uv}=geo.attributes;
+      for(let i=0;i<uv.count;i++)uv.setXY(i,uv.getX(i)*3,uv.getY(i)*3);
+    }
     const mesh=new T.Mesh(geo,material);mesh.position.set(x,y,z);parent.add(mesh);return mesh;
   }
   // Sections are [height, half width, half depth, forward offset] in metres.
@@ -1662,23 +1739,47 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     oval(lower,knuckleMat,0,-.045,-.058,.095,.095,.025);mergePart(upper);mergePart(lower);
     return {upper,lower,hand:makeHand(viewArmsRoot,side),upperLength,lowerLength,side};
   }
+  // Gather cloth near the joint. Offset the creases around the limb so they
+  // bunch on the flexor side and flatten out over the elbow or kneecap.
+  function jointFabric(parent,uniform,sections,joint,inside){
+    const rings=[];
+    for(let j=1;j<sections.length;j++){
+      const a=sections[j-1],b=sections[j];
+      rings.push(a);
+      if(Math.min(Math.abs(a[0]-joint),Math.abs(b[0]-joint))>.19)continue;
+      const count=Math.ceil((b[0]-a[0])/.009);
+      for(let i=1;i<count;i++){
+        const t=i/count;
+        rings.push([0,1,2,3].map(k=>(a[k]||0)*(1-t)+(b[k]||0)*t));
+      }
+    }
+    rings.push(sections[sections.length-1]);
+    bodySurface(parent,uniform,rings,32,(pos,i,x,y,front,uv)=>{
+      const distance=Math.abs(y-joint),angle=uv.getX(i)*Math.PI*2;
+      const band=Math.exp(-(((distance-.117)/.057)**2))*(.69+.31*inside*front);
+      const phase=distance*124+2.6*Math.sin(angle+.4)+Math.sin(2*angle+distance*36);
+      const fold=band*(.006*Math.sin(phase)+.002*Math.sin(phase*2+.7));
+      pos.setX(i,x-fold*Math.sin(angle));pos.setZ(i,pos.getZ(i)+fold*front);
+      uv.setY(i,(y-sections[0][0])*2.05);
+    });
+  }
   function operatorArm(model,side,{uniform,armor,accent}){
     const upper=new T.Group(),lower=new T.Group(),hand=new T.Group();
     const prefix=side<0?'right':'left';
     upper.name=prefix+'Upper';lower.name=prefix+'Lower';hand.name=prefix+'Hand';
     model.add(upper,lower,hand);
     // Deltoid, triceps and biceps blend into the elbow at y = -.39.
-    bodySurface(upper,uniform,[[-.446,0,0],[-.43,.045,.045],[-.395,.064,.067],
+    jointFabric(upper,uniform,[[-.446,0,0],[-.43,.045,.045],[-.395,.064,.067],
       [-.36,.068,.07],[-.312,.067,.071],[-.247,.079,.086,.005],[-.19,.084,.093,.003],
       [-.133,.085,.092],[-.085,.096,.105],[-.028,.105,.112],[.019,.098,.103],
-      [.058,.075,.079],[.079,.044,.052],[.086,0,0]]);
+      [.058,.075,.079],[.079,.044,.052],[.086,0,0]],-.39,1);
     muscle(upper,armor,side*.014,-.015,0,.216,.224,.247);
     muscle(upper,accent,side*.116,-.037,0,.027,.077,.139);
     muscle(upper,accent,side*.03,-.034,.118,.098,.032,.02);
     mergePart(upper,true);
-    bodySurface(lower,uniform,[[-.356,.046,.048],[-.302,.049,.05],[-.24,.054,.056],
+    jointFabric(lower,uniform,[[-.356,.046,.048],[-.302,.049,.05],[-.24,.054,.056],
       [-.175,.062,.068],[-.116,.073,.079,-.008],[-.076,.074,.08,-.009],
-      [-.032,.067,.072,-.006],[.005,.064,.064],[.045,.046,.048],[.062,0,0]]);
+      [-.032,.067,.072,-.006],[.005,.064,.064],[.045,.046,.048],[.062,0,0]],0,1);
     muscle(lower,armor,0,-.02,-.054,.116,.127,.067);
     bodySurface(lower,gloveMat,[[-.408,0,0],[-.386,.044,.044],[-.34,.054,.054],
       [-.311,.06,.06],[-.284,.06,.06],[-.277,.051,.052]]);
@@ -1813,12 +1914,48 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     for(const mesh of face.children)if(mesh.material===faceSkin)mesh.material=skin;
     faces[agent]=face;
   }
+  function tacticalVisor(head,team,agent){
+    const kit=kits[team],color=kit.lights[agent];
+    const marker=new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:.42,roughness:.36});
+    // A single curved lens keeps the iris visible under the tinted coating.
+    // The gasket uses the same edge samples, including the bridge of the nose.
+    const columns=40,rows=8,glass=new T.PlaneGeometry(1,1,columns,rows);
+    const {position,uv}=glass.attributes;
+    for(let i=0;i<position.count;i++){
+      const u=uv.getX(i)*2-1,v=uv.getY(i),a=Math.abs(u),corner=T.MathUtils.smoothstep(a,.8,1);
+      const top=.041-.011*corner+(agent==='RUSH'?.012*a-.008:0);
+      const lower=-.029+.023*Math.exp(-32*u*u)+.014*corner+(agent==='ECHO'?.005*Math.cos(u*6.28):0);
+      const z=.143-.082*u*u+.005*Math.sin(Math.PI*v)-.006*v;
+      position.setXYZ(i,.106*u,lower+(top-lower)*v,z);
+    }
+    glass.computeVertexNormals();
+    head.add(new T.Mesh(glass,kit.lens));
+    function rim(row,radius){
+      const path=[];
+      for(let x=0;x<=columns;x++)path.push(new T.Vector3().fromBufferAttribute(position,row*(columns+1)+x));
+      head.add(new T.Mesh(new T.TubeGeometry(new T.CatmullRomCurve3(path),columns,radius,8),helmetTrim));
+    }
+    rim(0,.0055);rim(rows,.0034);
+    for(const s of [-1,1]){
+      muscle(head,helmetTrim,s*.106,.009,.06,.022,.059,.025);
+      detailBox(head,helmetTrim,s*.117,.018,.012,.017,.041,.093).rotation.x=.12;
+      detailBox(head,marker,s*.126,.019,.019,.004,.012,.058);
+      // Short bright tabs retain a class signature at the temples.
+      const tab=detailBox(head,marker,s*.079,.039,.091,.032,.006,.007);
+      tab.rotation.y=s*.86;
+      if(agent==='RUSH')tab.rotation.z=s*.21;
+      if(agent==='ECHO'){
+        tube(head,helmetTrim,s*.037,.075,.132,.022,.026).rotation.x=Math.PI/2;
+        tube(head,kit.lens,s*.037,.075,.147,.016,.006).rotation.x=Math.PI/2;
+        const ring=new T.TorusGeometry(.016,.0024,6,24);
+        const trim=new T.Mesh(ring,marker);trim.position.set(s*.037,.075,.15);head.add(trim);
+      }
+    }
+  }
   function operatorHead(team,agent){
-    const {uniform,armor,accent,lights}=kits[team],head=new T.Group();
+    const {uniform,armor,accent}=kits[team],head=new T.Group();
     head.name='head';head.position.set(0,.625,.019);
     head.add(faces[agent].clone(true));
-    const color=lights[agent];
-    const light=new T.MeshStandardMaterial({color,emissive:color,emissiveIntensity:1.55,roughness:.23});
     // The mask follows the jaw, then rises over the temples but leaves the
     // bridge, nose, cheeks and eyes open. Fold the upper edge back inwards.
     const wrap=agent==='VEIL'?uniform:balaclava;
@@ -1838,33 +1975,28 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     }
     shroud.computeVertexNormals();
     const hood=new T.Mesh(shroud,wrap);hood.scale.z=1.25;hood.position.z=-.01;head.add(hood);
-    const shell=agent==='ECHO'?armor:uniform;
+    const shell=agent==='VEIL'?uniform:armor;
     bodySurface(head,shell,[[.04,.113,.139,-.009],[.044,.125,.15,-.009],[.06,.126,.151,-.009],
       [.092,.118,.139,-.009],[.124,.097,.117,-.011],[.145,.066,.081,-.011],
       [.154,.035,.043,-.011],[.157,0,0,-.011]],48,(p,i,x,y,front)=>{
       p.setY(i,y-.079*T.MathUtils.smoothstep(1-front,.16,1.35)*(1-T.MathUtils.smoothstep(y,.04,.113)));
     });
-    // Raised optics retain each silhouette and IFF colour without hiding the face.
-    armorPlate(head,armor,0,.067,.112,.196,.039,.058);
-    armorPlate(head,visorMat,0,.063,.133,.189,.039,.036);
-    if(agent==='VEIL')armorPlate(head,light,0,.064,.155,.16,.012,.008);
+    tacticalVisor(head,team,agent);
     for(const s of [-1,1]){
       if(agent!=='VEIL')muscle(head,armor,s*.11,-.004,-.02,.043,.125,.097);
       if(agent==='RUSH'){
-        armorPlate(head,light,s*.042,.063,.155,.077,.014,.008).rotation.z=s*.21;
         detailBox(head,accent,s*.039,.143,.029,.021,.015,.1).rotation.x=.23;
       }else if(agent==='ECHO'){
-        tube(head,light,s*.035,.066,.157,.021,.012).rotation.x=Math.PI/2;
-        tube(head,visorMat,s*.035,.066,.164,.012,.007).rotation.x=Math.PI/2;
-        tube(head,bootMat,s*.127,-.017,-.022,.052,.04).rotation.z=Math.PI/2;
+        tube(head,webbing,s*.127,-.017,-.022,.052,.04).rotation.z=Math.PI/2;
         tube(head,accent,s*.149,-.017,-.022,.033,.009).rotation.z=Math.PI/2;
       }else{
         muscle(head,uniform,s*.099,-.059,-.015,.052,.206,.149).rotation.z=-s*.12;
       }
-      muscle(head,armor,s*.103,.04,.078,.028,.112,.026).rotation.x=1.29;
-      detailBox(head,accent,s*.123,.028,.007,.013,.018,.087);
+      // Helmet rails and recessed fasteners.
+      detailBox(head,helmetTrim,s*.119,.047,-.021,.02,.025,.113).rotation.x=.14;
+      for(const z of [-.055,.009])tube(head,armor,s*.13,.047,z,.007,.006).rotation.z=Math.PI/2;
     }
-    if(agent==='ECHO')detailBox(head,bootMat,.126,.06,-.061,.012,.18,.012).rotation.x=-.24;
+    if(agent==='ECHO')detailBox(head,webbing,.126,.06,-.061,.012,.18,.012).rotation.x=-.24;
     armorPlate(head,accent,0,.046,-.158,.103,.015,.012);
     mergePart(head,true);return head;
   }
@@ -1872,18 +2004,24 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
   function buildOperatorTemplate(team){
     const model=new T.Group(),{uniform,armor,accent}=kits[team];
     const torso=new T.Group();torso.name='torso';torso.position.y=1.12;model.add(torso);
+    const pelvis=new T.Group();pelvis.name='pelvis';pelvis.position.y=.94;model.add(pelvis);
     // Pelvis, iliac crest and lumbar region overlap the mobile rib cage.
     bodySurface(model,uniform,[[.824,0,0],[.835,.102,.074],[.861,.157,.109,-.011],
       [.901,.193,.135,-.015],[.952,.208,.148,-.014],[1.003,.202,.143,-.007],
       [1.046,.191,.132],[1.114,.176,.121],[1.184,.175,.115],[1.21,0,0]]);
-    bodySurface(model,bootMat,[[.998,.202,.151],[1.006,.212,.158],[1.067,.203,.151],[1.076,.186,.141]]);
+    bodySurface(model,webbing,[[.998,.202,.151],[1.006,.212,.158],[1.067,.203,.151],[1.076,.186,.141]]);
     armorPlate(model,armor,0,1.036,.163,.084,.046,.019);
     for(const s of [-1,1]){
-      armorPlate(model,bootMat,s*.197,1.003,-.012,.135,.117,.059).rotation.y=s*1.52;
+      armorPlate(model,webbing,s*.197,1.003,-.012,.135,.117,.059).rotation.y=s*1.52;
       detailBox(model,armor,s*.11,1.035,.13,.031,.077,.022).rotation.y=s*.42;
     }
     for(let i=0;i<2;i++)armorPlate(model,armor,0,1.107+i*.056,.12+i*.01,.281+i*.024,.056,.053,.94);
     mergePart(model,true);
+    // Rebase the belt and pelvis on the hip line without moving the hit volumes.
+    for(const mesh of model.children.filter(m=>m.isMesh)){
+      mesh.geometry.translate(0,-pelvis.position.y,0);
+      pelvis.add(mesh);
+    }
 
     // V-shaped rib cage, paired pectorals, sloping trapezius and collarbones.
     bodySurface(torso,uniform,[[-.072,.174,.119],[-.009,.181,.126],[.052,.186,.13],
@@ -1896,30 +2034,30 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     }
     bodySurface(torso,balaclava,[[.372,.125,.11],[.414,.102,.092],[.453,.084,.083],
       [.495,.079,.084,.003],[.541,.083,.086,.009],[.574,.081,.082,.014],[.593,0,0]]);
-    bodySurface(torso,bootMat,[[.379,.134,.122],[.402,.128,.116],[.418,.113,.103],[.42,.09,.082]]);
+    bodySurface(torso,webbing,[[.379,.134,.122],[.402,.128,.116],[.418,.113,.103],[.42,.09,.082]]);
     // Fitted carrier with separate webbing, ballistic insert and magazine flaps.
-    bodySurface(torso,bootMat,[[.021,.18,.129],[.045,.201,.152],[.112,.215,.163],
+    bodySurface(torso,webbing,[[.021,.18,.129],[.045,.201,.152],[.112,.215,.163],
       [.179,.229,.173],[.251,.225,.178],[.296,.205,.168],[.336,.168,.143],[.348,.141,.113]]);
     armorPlate(torso,armor,0,.237,.17,.312,.194,.044,.91).rotation.x=.095;
     armorPlate(torso,accent,0,.283,.198,.194,.026,.009);
     for(const s of [-1,1]){
       // A curved webbing loop connects the front plate to the top of the pack.
-      const strap=bodySurface(torso,bootMat,[[-.162,.029,.016,-.299],[-.143,.031,.018,-.368],
+      const strap=bodySurface(torso,webbing,[[-.162,.029,.016,-.299],[-.143,.031,.018,-.368],
         [-.084,.032,.018,-.398],[.004,.032,.018,-.412],[.088,.032,.018,-.397],
         [.123,.032,.018,-.366],[.154,.032,.018,-.293],[.157,.032,.018,-.258]],20);
       strap.position.x=s*.147;strap.rotation.x=Math.PI/2;
       armorPlate(torso,accent,s*.147,.334,.159,.05,.034,.014).rotation.x=-.44;
       for(let j=0;j<2;j++){
         const x=s*(.041+j*.083),z=.167-j*.022;
-        armorPlate(torso,bootMat,x,.1,z,.071,.128,.064,.99).rotation.y=s*j*.28;
+        armorPlate(torso,webbing,x,.1,z,.071,.128,.064,.99).rotation.y=s*j*.28;
         armorPlate(torso,armor,x,.133,z+.034,.064,.046,.013).rotation.y=s*j*.28;
       }
     }
-    armorPlate(torso,bootMat,0,.184,-.183,.319,.401,.143);
+    armorPlate(torso,webbing,0,.184,-.183,.319,.401,.143);
     armorPlate(torso,armor,0,.19,-.25,.27,.325,.064);
-    for(const s of [-1,1])detailBox(torso,bootMat,s*.104,.187,-.278,.028,.34,.032);
+    for(const s of [-1,1])detailBox(torso,webbing,s*.104,.187,-.278,.028,.34,.032);
     armorPlate(torso,accent,0,.268,-.288,.156,.054,.018);
-    for(let i=0;i<3;i++)detailBox(torso,bootMat,0,.102+i*.036,-.289,.142,.014,.018);
+    for(let i=0;i<3;i++)detailBox(torso,webbing,0,.102+i*.036,-.289,.142,.014,.018);
     mergePart(torso,true);
 
     for(const s of [-1,1]){
@@ -1927,20 +2065,20 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
       hip.name=prefix+'Hip';knee.name=prefix+'Knee';foot.name=prefix+'Foot';
       hip.position.set(s*.101,.94,0);knee.position.y=-thighLength;foot.position.y=-shinLength;
       model.add(hip);hip.add(knee);knee.add(foot);
-      bodySurface(hip,uniform,[[-.507,0,0],[-.488,.053,.059],[-.455,.073,.074],
+      jointFabric(hip,uniform,[[-.507,0,0],[-.488,.053,.059],[-.455,.073,.074],
         [-.413,.077,.081],[-.374,.079,.084],[-.317,.086,.098,.004],
         [-.239,.098,.115,.005],[-.173,.105,.124],[-.106,.108,.13,-.007],
-        [-.046,.111,.131,-.011],[.015,.104,.123,-.008],[.057,.083,.094],[.09,0,0]]);
-      armorPlate(hip,bootMat,s*.101,-.203,.004,.137,.147,.05).rotation.y=s*1.48;
+        [-.046,.111,.131,-.011],[.015,.104,.123,-.008],[.057,.083,.094],[.09,0,0]],-thighLength,-1);
+      armorPlate(hip,webbing,s*.101,-.203,.004,.137,.147,.05).rotation.y=s*1.48;
       armorPlate(hip,armor,s*.127,-.17,.007,.123,.052,.016).rotation.y=s*1.48;
-      bodySurface(hip,bootMat,[[-.377,.08,.087],[-.369,.084,.093],[-.342,.089,.098],[-.337,.084,.094]]);
+      bodySurface(hip,webbing,[[-.377,.08,.087],[-.369,.084,.093],[-.342,.089,.098],[-.337,.084,.094]]);
       mergePart(hip,true);
       // Rounded patella and calf with its maximum girth behind the tibia.
-      bodySurface(knee,uniform,[[-.428,.052,.054],[-.355,.053,.061],[-.288,.058,.068,-.006],
+      jointFabric(knee,uniform,[[-.428,.052,.054],[-.355,.053,.061],[-.288,.058,.068,-.006],
         [-.232,.069,.081,-.012],[-.175,.079,.092,-.018],[-.136,.081,.093,-.018],
         [-.092,.075,.086,-.009],[-.055,.072,.077],[-.012,.076,.08],
-        [.018,.072,.075],[.052,.049,.055],[.073,0,0]]);
-      muscle(knee,bootMat,0,-.012,.043,.158,.183,.124);
+        [.018,.072,.075],[.052,.049,.055],[.073,0,0]],0,-1);
+      muscle(knee,webbing,0,-.012,.043,.158,.183,.124);
       armorPlate(knee,armor,0,-.015,.097,.128,.138,.047,.73).rotation.x=-.14;
       armorPlate(knee,accent,0,.016,.123,.085,.015,.008);
       bodySurface(knee,bootMat,[[-.476,.052,.061],[-.422,.063,.071],[-.362,.067,.074],
@@ -1949,7 +2087,7 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
       muscle(foot,bootMat,0,-.007,.001,.137,.156,.155);
       muscle(foot,bootMat,0,-.036,.066,.148,.253,.099).rotation.x=Math.PI/2;
       detailBox(foot,bootMat,0,-.077,.059,.144,.036,.256);
-      muscle(foot,armor,0,-.044,.149,.136,.078,.09);
+      muscle(foot,bootMat,0,-.041,.149,.137,.084,.093);
       mergePart(foot,true);
       operatorArm(model,s,kits[team]);
     }
@@ -1967,9 +2105,9 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     const legs=['right','left'].map(prefix=>({hip:model.getObjectByName(prefix+'Hip'),knee:model.getObjectByName(prefix+'Knee'),foot:model.getObjectByName(prefix+'Foot')}));
     model.traverse(mesh=>{
       if(!mesh.isMesh)return;
-      mesh.castShadow=mesh.receiveShadow=true;
+      mesh.castShadow=!mesh.material.transparent;mesh.receiveShadow=true;
       // Preserve the silhouette without outlining each strap, lens and marking.
-      mesh.userData.operatorSurface=mesh.material===kits[team].uniform||mesh.material===kits[team].armor||mesh.material===bootMat;
+      mesh.userData.operatorSurface=mesh.material===kits[team].uniform||mesh.material===kits[team].armor||mesh.material===bootMat||mesh.material===webbing;
       if(shadowOnly){
         if(!shadowMaterials.has(mesh.material)){
           const mat=mesh.material.clone();mat.colorWrite=false;mat.depthWrite=false;shadowMaterials.set(mesh.material,mat);
@@ -1978,7 +2116,7 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
       }
     });
     const mount=new T.Group();model.add(mount);
-    return {model,torso,head,arms,legs,mount,agent,pose:{phase:Math.random()*Math.PI*2}};
+    return {model,torso,pelvis:model.getObjectByName('pelvis'),head,arms,legs,mount,agent,pose:{phase:Math.random()*Math.PI*2}};
   }
   const enemyOutlineMaterial=new T.ShaderMaterial({
   side:T.BackSide,depthTest:true,depthWrite:false,
@@ -2013,7 +2151,7 @@ function instanceOperatorObject(object,actor){
     let entry=operatorBatches.get(key);
     if(!entry){
       const instanced=new T.InstancedMesh(mesh.geometry,mesh.material,16);
-      instanced.instanceMatrix.setUsage(T.DynamicDrawUsage);instanced.castShadow=instanced.receiveShadow=true;
+      instanced.instanceMatrix.setUsage(T.DynamicDrawUsage);instanced.castShadow=!mesh.material.transparent;instanced.receiveShadow=true;
       instanced.frustumCulled=false;instanced.count=0;scene.add(instanced);
       entry={mesh:instanced,refs:[],outline:null};operatorBatches.set(key,entry);
       if(mesh.userData.operatorSurface&&actor.team!==player.team){
@@ -2105,15 +2243,32 @@ function instanceOperatorObject(object,actor){
     foot.rotateX(toe);
   }
   function resetOperatorPose(operator){
-    Object.assign(operator.pose,{run:0,forward:0,lateral:0,air:0,tuck:0,landing:0,aim:0,pitch:0,kick:0,breath:operator.pose.phase});
+    Object.assign(operator.pose,{run:0,forward:0,lateral:0,air:0,tuck:0,landing:0,aim:0,pitch:0,kick:0,
+      breath:operator.pose.phase,turn:0,lastYaw:null,impactAge:1,impactSide:0,impactForward:0});
     animateOperator(operator,0,0);
   }
+  function flinch(bot,attacker,damage,headshot){
+    const p=bot.pose,yaw=bot.group.rotation.y;
+    const dx=bot.x-(attacker?.x??bot.x),dz=bot.z-(attacker?.z??bot.z);
+    const length=Math.hypot(dx,dz),strength=clamp(damage/36,.48,1)*(headshot?1.18:1);
+    p.impactSide=length?strength*(dx*Math.cos(yaw)-dz*Math.sin(yaw))/length:0;
+    p.impactForward=length?strength*(dx*Math.sin(yaw)+dz*Math.cos(yaw))/length:-strength;
+    p.impactAge=0;
+  }
   function animateOperator(operator,speed,dt){
-    const {model,torso,head,mount,pose:p}=operator,local=operator===playerOperator;
+    const {model,pelvis,torso,head,mount,pose:p}=operator,local=operator===playerOperator;
     const actor=local?player:operator,yaw=local?player.yaw+Math.PI:actor.group.rotation.y;
     const blend=1-Math.exp(-14*dt),sin=Math.sin(yaw),cos=Math.cos(yaw);
     const moving=clamp(speed/4.5,0,1),inv=speed>.01?1/speed:0;
     p.run+=(moving-p.run)*blend;
+    const delta=yaw-(p.lastYaw??yaw);
+    const turnRate=dt>0?Math.atan2(Math.sin(delta),Math.cos(delta))/dt:0;
+    p.lastYaw=yaw;
+    p.turn+=(clamp(turnRate/5,-1,1)-p.turn)*(1-Math.exp(-9*dt));
+    // Short damped response: peak near 50 ms, then settle with a small rebound.
+    p.impactAge=Math.min(1,p.impactAge+dt);
+    const pulse=1.94*Math.exp(-10*p.impactAge)*Math.sin(22*p.impactAge);
+    const sideHit=pulse*p.impactSide,backHit=pulse*p.impactForward;
     p.forward+=(((actor.vx||0)*sin+(actor.vz||0)*cos)*inv-p.forward)*blend;
     p.lateral+=(((actor.vx||0)*cos-(actor.vz||0)*sin)*inv-p.lateral)*blend;
     const airborne=actor.grounded===false,vy=actor.vy||0;
@@ -2128,11 +2283,14 @@ function instanceOperatorObject(object,actor){
     const pitch=local?-player.pitch:aiming?Math.atan2(actor.y+1.53-point.y,Math.hypot(point.x-actor.x,point.z-actor.z)):0;
     p.pitch+=(clamp(pitch,-.62,.55)-p.pitch)*blend;
     p.kick=Math.max(p.kick*Math.exp(-19*dt),local?clamp(recoil*16,0,1):actor.flashTime/.06);
-    p.breath+=dt*2.35;
+    p.breath=(p.breath+dt*(1.59+.96*p.run))%(Math.PI*2);
     const cycleLength=1.36+1.23*p.run;
     p.phase=(p.phase+dt*Math.min(2.35,speed/cycleLength)*Math.PI*2*(1-p.air))%(Math.PI*2);
     const stride=p.run*(1-p.air),step=Math.sin(p.phase),weight=Math.cos(p.phase);
-    const sway=.025*weight*stride,bob=(.044*step*step-.04)*stride;
+    const sway=.03*weight*stride,bob=(.044*step*step-.04)*stride;
+    const bank=-.13*p.turn*stride;
+    const hipTwist=-.11*step*stride*p.forward;
+    pelvis.rotation.set(.025*stride,hipTwist,.048*stride*weight,'YXZ');
     // Cancel the legacy group bob on the skin only, keeping the planted sole level.
     const pelvisY=bob-.061*p.landing;
     model.position.set(sway,pelvisY-(local?0:actor.group.position.y-actor.y),0);
@@ -2145,21 +2303,27 @@ function instanceOperatorObject(object,actor){
       const toe=recovery*(.55-.38*travel)+p.tuck*(leading?.12:.73);
       const height=.095-pelvisY
         +recovery*(.216-.089*travel)+p.tuck*(leading?.265:.153)+.15*Math.sin(toe);
-      plantFoot(operator.legs[i],x,height,z,toe);
+      const leg=operator.legs[i];
+      // Counter the pelvis rotation in the ankle target to keep the stance foot planted.
+      const hip=leg.hip.position.set(side*.101,0,0).applyQuaternion(pelvis.quaternion);
+      hip.y+=pelvis.position.y;
+      plantFoot(leg,x+side*.101-hip.x,height,z-hip.z,toe);
     }
-    const breath=Math.sin(p.breath)*.006,twist=.117*step*stride*(1-.65*p.aim);
-    torso.position.y=1.12+breath;
-    torso.rotation.set(.052+.108*stride*p.forward+.046*p.aim+.12*p.landing-.043*p.kick,
-      -.13-.072*p.aim+twist,-.084*stride*p.lateral-.017*weight*stride,'YXZ');
+    const inhale=(Math.sin(p.breath)+.14*Math.sin(2*p.breath))*(1-.66*stride)*(1-.45*p.aim);
+    const breath=.005*inhale,twist=.117*step*stride*(1-.65*p.aim);
+    torso.scale.set(1+.004*inhale,1,1+.012*inhale);
+    torso.position.set(-.008*weight*stride,1.12+breath,.002*inhale);
+    torso.rotation.set(.052+.108*stride*p.forward+.046*p.aim+.12*p.landing-.043*p.kick-.008*inhale+.12*backHit,
+      -.13-.072*p.aim+twist-.063*sideHit,-.084*stride*p.lateral-.048*weight*stride+bank-.132*sideHit,'YXZ');
     head.position.x=-.048*p.aim;
     head.position.y=.63-.026*p.aim;
-    head.rotation.set(p.pitch*.74-torso.rotation.x+.041*p.aim,-torso.rotation.y*.87,
-      .101*p.aim-torso.rotation.z*.67);
+    head.rotation.set(p.pitch*.74-torso.rotation.x+.041*p.aim+.156*backHit,-torso.rotation.y*.87-.07*sideHit,
+      .101*p.aim-torso.rotation.z*.67-.095*sideHit);
     const carry=1-p.aim;
-    mount.position.set(-.138+.037*p.aim+.026*step*stride*carry,
-      1.554-.181*carry+breath+.021*weight*stride*carry,.098+.028*stride-.039*p.kick);
+    mount.position.set(-.138+.037*p.aim+.026*step*stride*carry-.24*bank+.035*sideHit,
+      1.554-.181*carry+breath+.021*weight*stride*carry,.098+.028*stride-.039*p.kick+.03*backHit);
     mount.rotation.set(p.pitch+carry*(.225+.133*stride+.047*step*stride)+.12*p.air-.078*p.kick,
-      carry*(.166-.081*weight*stride),-.153*carry+.041*step*stride,'YXZ');
+      carry*(.166-.081*weight*stride),-.153*carry+.041*step*stride+.4*bank-.087*sideHit,'YXZ');
     poseArms(operator);
   }
   // Rigid sleeves and fingers cannot stretch, tear or lose skin weights.
@@ -2341,7 +2505,7 @@ function instanceOperatorObject(object,actor){
     if(!sdCombat()||!matchActive()||!Number.isFinite(damage)||damage<=0||victim.hp<=0||victim.dead||victim.state==='DEAD'||attacker?.team===victim.team||victim.invulnerable>0)return false;
     if(melee){victim.shield=0;victim.hp=0;}else{const absorbed=Math.min(victim.shield,damage);victim.shield-=absorbed;victim.hp=Math.max(0,victim.hp-(damage-absorbed));}
     if(victim===player){bloodOrigin.set(0,-.12,-.65).applyMatrix4(camera.matrixWorld);burst(bloodOrigin,0xcb2826,7);hurtFlash=Math.min(1,hurtFlash+.45);tone(90,.14,.055,'sine',30);if(victim.hp===0){deaths++;if(attacker&&attacker!==player)attacker.kills++;addFeed(attacker,player,headshot,melee);gameOver();}}
-    else{victim.hitFlash=.12;const fraction=(victim.hp+victim.shield)/200;victim.fill.scale.x=fraction;victim.fill.position.x=-.44*(1-fraction);if(victim.hp===0)killBot(victim,headshot,attacker,melee);}
+    else{victim.hitFlash=.12;flinch(victim,attacker,damage,headshot);const fraction=(victim.hp+victim.shield)/200;victim.fill.scale.x=fraction;victim.fill.position.x=-.44*(1-fraction);if(victim.hp===0)killBot(victim,headshot,attacker,melee);}
     return true;
   }
   function hurt(damage,attacker=null,melee=false){return applyDamage(player,damage,attacker,melee);}
