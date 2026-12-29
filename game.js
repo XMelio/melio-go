@@ -1054,13 +1054,10 @@ const captureMapShared=new Set(scene.children);
   const lensMat=weaponFinish('glass',0x25535a,.42,.02,1);
   lensMat.ior=1.53;lensMat.clearcoatRoughness=.055;lensMat.envMapIntensity=2; lensMat.userData.fixedFinish=true;
   const boreMat=weaponFinish('polymer',0x090c10,0,.1);boreMat.userData.fixedFinish=true;
-  const gloveMat=new T.MeshStandardMaterial({color:0x363932,roughness:.93,bumpMap:clothDetail,bumpScale:.004});
-  const sleeveMat=new T.MeshStandardMaterial({color:0x2D6A69,roughness:.9,bumpMap:clothDetail,bumpScale:.002}),handSkin=new T.MeshStandardMaterial({color:0xCE9D81,roughness:.76}),knuckleMat=new T.MeshStandardMaterial({color:0x4C7777,roughness:.73,bumpMap:clothDetail,bumpScale:.001});
-  let buildingGun=new T.Group();gun.add(buildingGun);weaponModels.push(buildingGun);
-  for(const mat of [gloveMat,knuckleMat]){
-    mat.roughness=mat===gloveMat?1:.985;mat.metalness=0;
-    mat.envMapIntensity=.32;mat.roughnessMap=surfaceMap('cloth','rough');
-  }
+  const gloveMat=new T.MeshStandardMaterial({color:0x363932,roughness:1,bumpMap:clothDetail,
+    bumpScale:.004,envMapIntensity:.32,roughnessMap:surfaceMap('cloth','rough')});
+  const displayAK=new T.Group();
+  let buildingGun=displayAK;
   function gunBox(w,h,d,x,y,z,mat){const mesh=new T.Mesh(boxGeometry(w,h,d),mat);mesh.position.set(x,y,z);buildingGun.add(mesh);return mesh;}
   function gunCylinder(radius,length,x,y,z,material=gunMetal){const mesh=new T.Mesh(new T.CylinderGeometry(radius,radius,length,16,1),material);mesh.rotation.x=Math.PI/2;mesh.position.set(x,y,z);buildingGun.add(mesh);return mesh;}
   function gunOval(w,h,d,x,y,z,material){const mesh=new T.Mesh(new T.SphereGeometry(1,16,10),material);mesh.scale.set(w/2,h/2,d/2);mesh.position.set(x,y,z);buildingGun.add(mesh);return mesh;}
@@ -1190,11 +1187,133 @@ const captureMapShared=new Set(scene.children);
     gunBox(.097,.024,.038,0,.043,.249,gunGrip);
     gunBox(.102,.079,.023,0,-.008,.141,gunMetal);
   });
-  const akBolt=assembly('AK carrier',()=>{
+  assembly('AK carrier',()=>{
     for(const side of [-1,1])gunBox(.007,.023,.087,side*.061,.034,-.094,gunMetal);
     gunBox(.048,.014,.021,.078,.033,-.068,gunMetal);
     gunBox(.01,.021,.027,.101,.033,-.068,gunAccent);
   });
+  // The close-up has its own geometry. Keep the original in the collection and on bots.
+  buildingGun=new T.Group();gun.add(buildingGun);weaponModels.push(buildingGun);
+  function buildViewAK(){
+    // The existing colour and gloss maps include the old base finish. Extract
+    // neutral grain and small roughness variations for the darker PBR values.
+    function modulation(source,offset){
+      const canvas=document.createElement('canvas');
+      canvas.width=source.image.width;canvas.height=source.image.height;
+      const ctx=canvas.getContext('2d');ctx.drawImage(source.image,0,0);
+      const pixels=ctx.getImageData(0,0,canvas.width,canvas.height),data=pixels.data;
+      for(let k=0;k<data.length;k+=4)data[k]=data[k+1]=data[k+2]=data[k]+offset;
+      ctx.putImageData(pixels,0,0);
+      const map=new T.CanvasTexture(canvas);map.colorSpace=source.colorSpace;
+      map.wrapS=map.wrapT=T.RepeatWrapping;pbrTextures.push(map);
+      return map;
+    }
+    const steel=weaponFinish('steel',0x1e2022,.88,.26);
+    steel.roughness=.28;steel.roughnessMap=modulation(gunSurfaces.steel.roughnessMap,144);
+    const walnut=weaponFinish('walnut',0x3b2314,0,.32);
+    walnut.roughness=.72;walnut.roughnessMap=modulation(gunSurfaces.walnut.roughnessMap,148);
+    walnut.map=modulation(gunSurfaces.walnut.map,86);
+    const width=.105*.65,half=width/2;
+    const receiver=gunProfile([[.122,.048],[-.211,.048],[-.24,.031],[-.237,-.036],
+      [-.193,-.054],[-.061,-.054],[-.046,-.065],[.05,-.065],[.122,-.036]],width,steel,.0025);
+    receiver.name='Stamped receiver';
+    // A half-round pressed cover with three raised transverse stiffeners.
+    function cover(radius,z,length){
+      const section=new T.Shape();
+      section.absarc(0,0,radius,0,Math.PI,false);section.closePath();
+      const geo=new T.ExtrudeGeometry(section,{depth:length,curveSegments:24,
+        bevelSize:.0008,bevelThickness:.001,bevelSegments:3});
+      gunMesh(geo,steel,0,.049,z);
+    }
+    cover(half-.001,-.184,.303);
+    for(const z of [-.137,-.047,.042])cover(half+.0006,z,.004);
+    gunBox(.016,.01,.012,0,.061,.123,steel);
+    for(const s of [-1,1]){
+      gunBox(.003,.005,.299,s*half,.045,-.032,steel);
+      gunBox(.001,.012,.09,s*half,.016,-.11,boreMat);
+      for(const z of [-.208,-.178,-.036,.058,.094])pin(s*half,-.018,z,.004,steel);
+      pin(s*half,.016,.076,.006,steel);
+    }
+    // Rounded, varying cross sections along the stock and the two handguards.
+    // Each row is [z, centre height, half width, half height].
+    function furniture(rows,mat){
+      const geo=new T.PlaneGeometry(1,1,32,rows.length-1);
+      const p=geo.attributes.position;
+      const rounded=x=>Math.sign(x)*Math.pow(Math.abs(x),.72);
+      rows.forEach(([z,y,w,h],i)=>{
+        for(let j=0;j<=32;j++){
+          const a=(j%32)*Math.PI/16;
+          p.setXYZ(i*33+j,w*rounded(Math.cos(a)),y-h*rounded(Math.sin(a)),z);
+        }
+      });
+      geo.computeVertexNormals();
+      const n=geo.attributes.normal;
+      for(let i=0;i<p.count;i+=33){
+        const seam=new T.Vector3().fromBufferAttribute(n,i).add(new T.Vector3().fromBufferAttribute(n,i+32)).normalize();
+        for(const k of [i,i+32])n.setXYZ(k,seam.x,seam.y,seam.z);
+      }
+      gunMesh(geo,mat,0,0,0);
+    }
+    furniture([[.11,.001,.027,.039],[.137,0,.028,.039],[.164,-.004,.025,.033],
+      [.188,-.005,.023,.032],[.215,-.004,.024,.038],[.237,-.003,.026,.043],
+      [.266,-.006,.028,.047],[.326,-.016,.03,.054],[.393,-.027,.031,.062]],walnut);
+    furniture([[.122,.001,.031,.042],[.132,0,.03,.041],[.135,0,.028,.039]],steel);
+    furniture([[.391,-.027,.031,.062],[.395,-.027,.032,.063],
+      [.403,-.027,.031,.062],[.405,-.027,0,0]],steel);
+    furniture([[-.476,-.005,.03,.031],[-.451,-.009,.035,.038],[-.399,-.012,.04,.043],
+      [-.343,-.014,.042,.046],[-.29,-.012,.041,.045],[-.232,-.009,.035,.04]],walnut);
+    furniture([[-.467,.062,.022,.015],[-.427,.064,.03,.02],
+      [-.309,.064,.032,.021],[-.241,.062,.023,.016]],walnut);
+    for(const z of [-.472,-.236]){
+      gunProfile([[z-.005,.032],[z+.005,.032],[z+.005,-.044],[z-.005,-.044]],.071,steel,.001);
+      gunCylinder(.026,.015,0,.061,z,steel);
+    }
+    // The gas tube bridges the exposed barrel to the sloping gas block.
+    gunCylinder(.013,.666,0,.029,-.564,steel);
+    gunCylinder(.011,.386,0,.062,-.403,steel);
+    gunCylinder(.015,.059,0,.062,-.515,steel);
+    gunProfile([[-.617,.033],[-.593,.071],[-.574,.071],[-.592,.029]],.025,steel,.002);
+    gunCylinder(.017,.032,0,.029,-.605,steel);
+    gunCylinder(.016,.038,0,.029,-.81,steel);
+    gunProfile([[-.826,.034],[-.817,.085],[-.803,.085],[-.79,.034]],.016,steel,.001);
+    gunBox(.034,.007,.018,0,.086,-.81,steel);
+    gunBox(.003,.023,.004,0,.099,-.81,steel);
+    for(const s of [-1,1]){
+      gunBox(.004,.033,.014,s*.016,.102,-.81,steel).rotation.z=-s*.18;
+      gunBox(.012,.009,.023,s*.011,.105,-.18,steel);
+    }
+    gunProfile([[-.237,.045],[-.228,.087],[-.179,.1],[-.164,.096],[-.164,.051]],.049,steel,.002);
+    gunBox(.036,.005,.064,0,.1,-.2,steel);
+    // Hollow brake with a slanted lip, terminating at the existing muzzle anchor.
+    const brake=new T.LatheGeometry([[.013,0],[.016,.004],[.016,.028],[.015,.031],
+      [.009,.031],[.008,.029],[.008,0]].map(([r,h])=>new T.Vector2(r,h)),40);
+    const lip=brake.attributes.position;
+    for(let i=0;i<lip.count;i++)if(lip.getY(i)>.02)lip.setY(i,lip.getY(i)-.49*lip.getZ(i));
+    brake.computeVertexNormals();
+    gunMesh(brake,steel,0,.029,-.886).rotation.x=-Math.PI/2;
+    gunCylinder(.009,.001,0,.029,-.897,boreMat);
+
+    const mag=new T.ExtrudeGeometry(magShape,{depth:.052,bevelSize:.003,bevelThickness:.002,bevelSegments:3,curveSegments:20});
+    gunMesh(mag,steel,-.026,-.05,-.12).rotation.y=Math.PI/2;
+    for(const s of [-1,1])for(const t of [.16,.38,.60,.82]){
+      const rib=new T.QuadraticBezierCurve3(new T.Vector3(s*.028,-.05,-.068-.099*t),
+        new T.Vector3(s*.028,-.27+.04*t,-.077-.095*t),new T.Vector3(s*.028,-.375+.04*t,-.21-.08*t));
+      gunMesh(new T.TubeGeometry(rib,20,.0028,8),steel,0,0,0);
+    }
+    gunBox(.06,.009,.095,0,-.356,-.25,steel).rotation.x=.46;
+    gunProfile([[.032,-.057],[.094,-.046],[.126,-.215],[.059,-.219]],.054,gunGrip,.005);
+    const guard=gunMesh(new T.TorusGeometry(.032,.0035,10,40),steel,0,-.087,-.008);
+    guard.rotation.y=Math.PI/2;guard.scale.x=1.42;
+    gunBox(.007,.032,.009,0,-.081,-.006,steel).rotation.x=.32;
+    batchMeshes(buildingGun.children.filter(m=>m!==receiver),buildingGun);
+    // Keep a separate rigid carrier for the existing action animation.
+    return assembly('AK carrier',()=>{
+      for(const s of [-1,1])gunBox(.003,.014,.078,s*half,.031,-.094,steel);
+      gunBox(.033,.009,.014,.048,.03,-.068,steel);
+      gunBox(.008,.015,.021,.065,.03,-.068,steel);
+    });
+  }
+  const akBolt=buildViewAK();
   for(let i=1;i<5;i++){
     buildingGun=new T.Group();buildingGun.visible=false;gun.add(buildingGun);weaponModels.push(buildingGun);
     if(i===1){
@@ -1402,11 +1521,11 @@ const captureMapShared=new Set(scene.children);
     };
   }
   polishSteel(gunMetal);
-  for(const model of weaponModels)model.traverse(mesh=>{if(mesh.isMesh)projectWeaponUV(mesh);});
+  for(const model of [displayAK,...weaponModels])model.traverse(mesh=>{if(mesh.isMesh)projectWeaponUV(mesh);});
   // Freeze the neutral assemblies before any player camo, slide or bolt motion.
   const carriedModels=weaponModels.map((model,index)=>{
     if(weapons[index].melee)return null;
-    const rest=model.clone(true);rest.visible=true;return rest;
+    const rest=(index===0?displayAK:model).clone(true);rest.visible=true;return rest;
   });
 const bottle=new T.Group();bottle.visible=false;viewScene.add(bottle);
 const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughness:.28}),bottleCap=new T.MeshStandardMaterial({color:0xECE8E1,metalness:.45,roughness:.38});
@@ -1883,48 +2002,121 @@ const bottleMat=new T.MeshStandardMaterial({color:0x3FD1C7,metalness:.12,roughne
     mesh.position.set(x,y,z);mesh.scale.set(w/(2*radius),1,d/(2*radius));parent.add(mesh);
     return mesh;
   }
-  const handFinishes=new Map();
-  function bakeFingerAO(group){
-    // Measure proximity to neighbouring phalanges in local space, once after merging.
-    for(const mesh of group.children){
-      const base=mesh.material;
-      if(base!==gloveMat&&base!==handSkin)continue;
-      if(!handFinishes.has(base)){
-        const mat=base.clone();mat.vertexColors=true;handFinishes.set(base,mat);
-      }
-      mesh.material=handFinishes.get(base);
-      const {position:p,normal:n}=mesh.geometry.attributes,colors=new Float32Array(p.count*3);
-      for(let i=0;i<p.count;i++){
-        const x=p.getX(i),y=p.getY(i),z=p.getZ(i);
-        const reach=clamp((.002-y)/.022,0,1)*clamp((z+.012)/.023,0,1);
-        let shade=0;
-        for(let j=0;j<3;j++){
-          const dx=Math.abs(x-(-.02+j*.02));
-          const gap=Math.max(0,1-dx/.008);
-          shade=Math.max(shade,reach*gap*gap*(.27+.38*Math.abs(n.getX(i))));
+  const viewGlove=new T.MeshStandardMaterial({color:0x181818,roughness:.85,metalness:0,
+    normalMap:leatherMaps.normalMap,normalScale:new T.Vector2(.29,.29)});
+  function viewHand(side){
+    const hand=new T.Group(),glove=new T.Group();
+    viewArmsRoot.add(hand);hand.add(glove);
+    // Model the grip in weapon space, preserving the existing wrist rotations.
+    glove.rotation.z=side<0?.14:-.32;
+    function finger(points,radius){
+      const curve=new T.CatmullRomCurve3(points.map(v=>new T.Vector3(...v)));
+      const geo=new T.TubeGeometry(curve,28,radius,16,false);
+      const p=geo.attributes.position,center=new T.Vector3(),v=new T.Vector3();
+      for(let i=0;i<=28;i++){
+        const t=i/28;
+        curve.getPointAt(t,center);
+        // Slight joint creases and rounded, closed fingertips.
+        const cap=Math.min(1,Math.min(t,1-t)*8);
+        const scale=Math.sqrt(cap*(2-cap))*(1-.15*t+.045*Math.cos(t*6*Math.PI));
+        for(let j=0;j<=16;j++){
+          const k=i*17+j;
+          v.fromBufferAttribute(p,k).sub(center).multiplyScalar(scale).add(center);
+          p.setXYZ(k,v.x,v.y,v.z);
         }
-        colors[i*3]=1-shade;colors[i*3+1]=1-shade*.94;colors[i*3+2]=1-shade*.81;
       }
-      mesh.geometry.setAttribute('color',new T.BufferAttribute(colors,3));
+      geo.computeVertexNormals();
+      glove.add(new T.Mesh(geo,viewGlove));
     }
-  }
-  function makeHand(parent,side,scale=1){
-    const group=new T.Group();parent.add(group);group.scale.setScalar(scale);oval(group,gloveMat,0,0,0,.095,.092,.113);detailBox(group,knuckleMat,0,.043,.005,.077,.018,.074);
-    for(let f=0;f<4;f++){
-      const x=-.030+f*.020;oval(group,gloveMat,x,-.026,.043,.022,.052,.039);oval(group,handSkin,x,-.046,.033,.020,.020,.026);oval(group,gloveMat,x,-.038,.007,.021,.022,.033);
+    if(side>0){
+      // Left palm below the fore-end, thumb along the near cheek.
+      bodySurface(glove,viewGlove,[[-.046,0,0],[-.04,.027,.039],[-.027,.049,.054],
+        [-.009,.063,.057],[.008,.057,.055],[.021,.036,.047],[.025,0,0]]);
+      finger([[-.019,-.017,.026],[-.035,.011,.032],[-.041,.046,.023],
+        [-.034,.073,-.003],[-.029,.089,-.035]],.018);
+      for(let i=0;i<4;i++){
+        const z=(i-1.5)*.026,reach=[.086,.096,.088,.071][i];
+        finger([[.017,-.016,z],[.052,-.001,z],[.071,.024,z],
+          [.074,reach*.73,z-.004],[.065,reach,z-.009]],.0138-i*.00045);
+      }
+    }else{
+      // Right palm behind the grip, with a higher, independently bent index.
+      bodySurface(glove,viewGlove,[[-.059,0,0],[-.049,.029,.028,.012],
+        [-.028,.042,.043,.018],[.006,.043,.046,.018],[.039,.038,.042,.012],[.057,0,0]]);
+      finger([[.012,.011,.034],[-.018,.034,.045],[-.047,.042,.022],
+        [-.053,.032,-.01],[-.046,.017,-.036]],.017);
+      finger([[.017,.024,.004],[.03,.041,-.028],[.022,.052,-.064],
+        [-.001,.053,-.088],[-.023,.046,-.093]],.012);
+      for(let i=0;i<3;i++){
+        const h=.009-i*.025,z=-.048+i*.007;
+        finger([[.021,h,.016],[.029,h,.001],[.025,h,z+.014],
+          [.001,h-.005,z],[-.034+i*.004,h-.009,z+.004]],.0136-i*.0006);
+      }
     }
-    const thumb=oval(group,handSkin,side*.047,.008,.021,.033,.061,.030);thumb.rotation.z=side*-.6;mergePart(group);bakeFingerAO(group);return group;
+    mergePart(glove,true);
+    return hand;
   }
+
+  // Reuse a single tube per arm. The three main anchors are the existing
+  // IK pivots, so every pose deforms the same vertices without rebuilding meshes.
   function viewArm(side){
-    const upper=new T.Group(),lower=new T.Group(),upperLength=.44,lowerLength=.42;
-    viewArmsRoot.add(upper,lower);
-    oval(upper,viewFabric,0,-upperLength*.49,0,.145,upperLength+.05,.145);
-    oval(upper,knuckleMat,0,-upperLength*.19,.014,.15,.10,.15);
-    oval(lower,viewFabric,0,-lowerLength*.40,0,.127,lowerLength*.88,.13);
-    for(const y of [-.06,-.14,-.21])oval(lower,viewFabric,0,y,-.001,.131,.024,.139).rotation.z=side*.08;
-    tube(lower,gloveMat,0,-lowerLength+.028,0,.055,.07);
-    oval(lower,knuckleMat,0,-.045,-.058,.095,.095,.025);mergePart(upper);mergePart(lower);
-    return {upper,lower,hand:makeHand(viewArmsRoot,side),upperLength,lowerLength,side};
+    const upper=new T.Object3D(),lower=new T.Object3D(),hand=viewHand(side);
+    const upperLength=.44,lowerLength=.42,rows=80,sides=32;
+    lower.position.y=-upperLength;hand.position.y=-upperLength-lowerLength;
+    const before=new T.Vector3(0,-upperLength*.65,0),after=new T.Vector3(0,-upperLength-lowerLength*.35,0);
+    const curve=new T.CatmullRomCurve3([upper.position,before,lower.position,after,hand.position],false,'catmullrom',.57);
+    const geometry=new T.TubeGeometry(curve,rows,1,sides,false);
+    const sleeve=new T.Mesh(geometry,viewFabric);
+    sleeve.frustumCulled=false;viewArmsRoot.add(sleeve);
+    const {position,normal,uv}=geometry.attributes;
+    position.setUsage(T.DynamicDrawUsage);normal.setUsage(T.DynamicDrawUsage);
+    const offsets=new Float32Array(position.count*2);
+    const centers=Array.from({length:rows+1},()=>new T.Vector3());
+    // Store taper and diagonal fold displacements in the cross section once.
+    for(let i=0;i<=rows;i++){
+      const t=i/rows,fore=T.MathUtils.smoothstep(t,.61,1);
+      const radius=.076-.011*T.MathUtils.smoothstep(t,.12,.48)-.025*fore;
+      const gather=.002+.005*Math.exp(-((t-.52)**2)/.012)+.0035*Math.exp(-((t-.86)**2)/.01);
+      for(let j=0;j<=sides;j++){
+        const k=i*(sides+1)+j,a=j*2*Math.PI/sides;
+        const wave=74*t+2.6*Math.sin(a+side*7*t)+.8*Math.sin(3*a-9*t);
+        const fold=gather*(.69*Math.sin(wave)+.31*Math.sin(1.7*wave+2*a));
+        const r=radius+fold+.0017*Math.cos(a*5+12*t)-.018*T.MathUtils.smoothstep(t,.97,1);
+        offsets[2*k]=-r*Math.cos(a);offsets[2*k+1]=.96*r*Math.sin(a);
+        uv.setXY(k,j/sides,2*t);
+      }
+    }
+    const axis=new T.Vector3(),tangent=new T.Vector3(),across=new T.Vector3(),v=new T.Vector3();
+    function fitSleeve(){
+      // Spread the adjacent sections on tight bends so the fabric cannot
+      // fold through itself when the off hand rests close to the shoulder.
+      v.subVectors(hand.position,upper.position);
+      const spread=Math.max(0,.157-.175*v.length());
+      v.normalize();
+      before.lerpVectors(upper.position,lower.position,.65).addScaledVector(v,-spread);
+      after.lerpVectors(hand.position,lower.position,.65).addScaledVector(v,spread);
+      // The bend plane gives a stable frame through the elbow, even at inflections.
+      axis.subVectors(lower.position,upper.position).cross(v.subVectors(hand.position,lower.position)).normalize();
+      for(let i=0;i<=rows;i++)curve.getPoint(i/rows,centers[i]);
+      for(let i=0;i<=rows;i++){
+        tangent.subVectors(centers[Math.min(i+1,rows)],centers[Math.max(i-1,0)]).normalize();
+        across.crossVectors(tangent,axis).normalize();
+        for(let j=0;j<=sides;j++){
+          const k=i*(sides+1)+j;
+          v.copy(centers[i]).addScaledVector(axis,offsets[2*k]).addScaledVector(across,offsets[2*k+1]);
+          position.setXYZ(k,v.x,v.y,v.z);
+        }
+      }
+      position.needsUpdate=true;
+      geometry.computeVertexNormals();
+      // Share normals at the duplicated UV seam.
+      for(let a=0;a<position.count;a+=sides+1){
+        const b=a+sides;
+        v.fromBufferAttribute(normal,a).add(across.fromBufferAttribute(normal,b)).normalize();
+        normal.setXYZ(a,v.x,v.y,v.z);normal.setXYZ(b,v.x,v.y,v.z);
+      }
+    }
+    return {upper,lower,hand,upperLength,lowerLength,side,fitSleeve};
   }
   // Gather cloth near the joint. Offset the creases around the limb so they
   // bunch on the flexor side and flatten out over the elbow or kneecap.
@@ -2539,7 +2731,6 @@ function instanceOperatorObject(object,actor){
       carry*(.166-.081*weight*stride),-.153*carry+.041*step*stride+.4*bank-.087*sideHit,'YXZ');
     poseArms(operator);
   }
-  // Rigid sleeves and fingers cannot stretch, tear or lose skin weights.
   function wovenSleeve(){
     // Periodic warp and weft, sampled once in tangent space. Keep the rifle stock separate.
     const size=256,canvas=document.createElement('canvas');
@@ -2564,9 +2755,8 @@ function instanceOperatorObject(object,actor){
     const map=new T.CanvasTexture(canvas);
     map.wrapS=map.wrapT=T.RepeatWrapping;map.repeat.set(2,2);
     map.colorSpace=T.NoColorSpace;pbrTextures.push(map);
-    const fabric=sleeveMat.clone();
-    fabric.bumpMap=null;fabric.normalMap=map;fabric.normalScale.set(.82,.82);fabric.roughness=.81;
-    return fabric;
+    return new T.MeshStandardMaterial({color:0x2f3b36,roughness:.92,metalness:0,
+      normalMap:map,normalScale:new T.Vector2(.44,.44)});
   }
   const viewArmsRoot=new T.Group();viewScene.add(viewArmsRoot);
   const viewArms={arms:[viewArm(-1),viewArm(1)],targets:[new T.Vector3(),new T.Vector3()]};
@@ -2589,6 +2779,7 @@ function instanceOperatorObject(object,actor){
       // Pull the offscreen shoulder toward the grip only when reloading at an extreme angle.
       const reach=shoulderVec.distanceTo(viewArms.targets[i]),maxReach=arm.upperLength+arm.lowerLength-.015;if(reach>maxReach)shoulderVec.lerp(viewArms.targets[i],1-maxReach/reach);
       solveRigidArm(arm,shoulderVec,viewArms.targets[i],poleVec);arm.hand.quaternion.copy(drinkTime>0&&i===0?bottle.quaternion:gun.quaternion);arm.hand.rotateZ(i===0?-.14:.32);
+      arm.fitSleeve();
     }
   }
   resetOperatorPose(playerOperator);
@@ -3442,7 +3633,7 @@ function instanceOperatorObject(object,actor){
   }
 
   const baseWeaponMaterials=new Map(),skinMaterials=new Map(),skinTextures=new Map();
-  for(const model of weaponModels)model.traverse(mesh=>{if(mesh.isMesh)baseWeaponMaterials.set(mesh,mesh.material);});
+  for(const model of [displayAK,...weaponModels])model.traverse(mesh=>{if(mesh.isMesh)baseWeaponMaterials.set(mesh,mesh.material);});
   function skinTexture(id){
   if(skinTextures.has(id))return skinTextures.get(id);
   const canvas=document.createElement('canvas');canvas.width=canvas.height=256;const ctx=canvas.getContext('2d');
@@ -3460,7 +3651,7 @@ function instanceOperatorObject(object,actor){
 }
   function applyWeaponSkin(index){
     const weapon=weapons[index],id=skinSelection[weapon.id]||'CLASSIC';
-    weaponModels[index].traverse(mesh=>{
+    const apply=mesh=>{
       if(!mesh.isMesh)return;const base=baseWeaponMaterials.get(mesh);if(!base)return;
       if(id==='CLASSIC'||base.roughness<.1||base.userData.fixedFinish){mesh.material=base;return;}
       const key=weapon.id+':'+id+':'+base.uuid;
@@ -3468,7 +3659,9 @@ function instanceOperatorObject(object,actor){
         if(base.userData.wornSteel){mat.roughness=id==='GOLD'?.48:.6;polishSteel(mat);}
         mat.needsUpdate=true;skinMaterials.set(key,mat);}
       mesh.material=skinMaterials.get(key);
-    });
+    };
+    weaponModels[index].traverse(apply);
+    if(index===0)displayAK.traverse(apply);
   }
   function chooseSkin(weaponId,id){
     if(!Object.hasOwn(skinSelection,weaponId)||!Object.hasOwn(skinDB,id))return false;skinSelection[weaponId]=id;try{localStorage.setItem('melio-go-skins',JSON.stringify(skinSelection));}catch(error){}
@@ -3478,7 +3671,7 @@ function instanceOperatorObject(object,actor){
   const collectionLight=new T.DirectionalLight(sunTint,2.55);collectionLight.position.copy(sunDir);collectionScene.add(collectionLight);
   let collectionWeapon='assault',collectionModel=null,collectionReturn='MENU',collectionAngle=-.75,collectionDrag=false,collectionPointer=0;
   function refreshCollection(){
-    if(collectionModel)collectionScene.remove(collectionModel);const index=weapons.findIndex(w=>w.id===collectionWeapon);applyWeaponSkin(index);collectionModel=weaponModels[index].clone(true);collectionModel.visible=true;collectionModel.position.set(0,0,0);collectionModel.rotation.set(0,0,0);collectionModel.updateMatrixWorld(true);
+    if(collectionModel)collectionScene.remove(collectionModel);const index=weapons.findIndex(w=>w.id===collectionWeapon);applyWeaponSkin(index);collectionModel=(index===0?displayAK:weaponModels[index]).clone(true);collectionModel.visible=true;collectionModel.position.set(0,0,0);collectionModel.rotation.set(0,0,0);collectionModel.updateMatrixWorld(true);
     const box=new T.Box3().setFromObject(collectionModel),center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3()),scale=1.3/Math.max(size.x,size.y,size.z);const pivot=new T.Group();collectionModel.position.sub(center);pivot.add(collectionModel);pivot.scale.setScalar(scale);collectionModel=pivot;collectionScene.add(collectionModel);collectionCamera.position.set(0,.15,2.2);collectionCamera.lookAt(0,0,0);
     $('collectionName').textContent=weapons[index].name;$('collectionSkin').textContent=skinDB[skinSelection[collectionWeapon]].name;
     for(const id of Object.keys(skinSelection)){const b=$('collection-'+id);b.classList.toggle('selected',id===collectionWeapon);b.setAttribute('aria-pressed',String(id===collectionWeapon));}
